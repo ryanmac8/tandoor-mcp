@@ -241,7 +241,7 @@ Items are referred to by food name (e.g. `"lemons"`, plurals match) or entry ID;
 - `set_food_category` — Put foods in an aisle so they group together on the list
 ### Food & Inventory
 
-- `search_foods` — Search for foods/ingredients with fuzzy name matching
+- `search_foods` — Search for foods/ingredients with fuzzy name matching. `limit` requests a page size (Tandoor may cap it at 200); use 1-based `page` and `has_next` to retrieve more results, keeping `query` and `limit` unchanged between pages.
 - `update_pantry` — Record what's on hand, with quantities: `"7 lb chicken breast"` (or `"7lb …"`, or `food` + `amount`/`unit`) goes into Tandoor's inventory (Tandoor 2.6+, locations like Freezer / Fridge / Pantry via `location`) and marks the food on hand. The amount sets the quantity; `add: true` adds to it. Optional `expires` (YYYY-MM-DD) and `note`. Without an amount only the on-hand flag changes. `available: false` (or amount 0) zeroes the quantity (only at `location` if given) and unmarks the food once nothing is left. Matches foods by exact name or plural and creates missing ones (optional `supermarket_category`; disable with `create_missing: false`)
 - `get_inventory` — List inventory quantities (food, amount, unit, location, expiry) plus foods ticked on hand with no quantity (`on_hand_without_quantity`), optionally filtered by `food` (name contains) and `location`
 - `find_duplicate_foods` — List foods that look like duplicates (same name apart from case, spacing, or a simple plural)

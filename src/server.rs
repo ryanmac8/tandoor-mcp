@@ -194,6 +194,47 @@ pub struct AddStepInput {
 }
 
 /// An ingredient entry is either a food or a section header, never both.
+/// Make a parsed `recipe-from-source` recipe acceptable to the create endpoint, which
+/// rejects the parser's `null` ingredient `order`.
+fn prepare_parsed_recipe(recipe: &mut serde_json::Value) {
+    let Some(steps) = recipe["steps"].as_array_mut() else {
+        return;
+    };
+    for (step_order, step) in steps.iter_mut().enumerate() {
+        if step["order"].is_null() {
+            step["order"] = json!(step_order);
+        }
+        let Some(ingredients) = step["ingredients"].as_array_mut() else {
+            continue;
+        };
+        for (order, ingredient) in ingredients.iter_mut().enumerate() {
+            if ingredient["order"].is_null() {
+                ingredient["order"] = json!(order);
+            }
+        }
+    }
+}
+
+/// Parse a meal-plan date given as `YYYY-MM-DD`, naming the offending field on error.
+fn parse_plan_date(field: &str, value: &str) -> Result<chrono::NaiveDate, McpError> {
+    chrono::NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d").map_err(|e| {
+        McpError::invalid_params(
+            format!("Invalid {field}: expected YYYY-MM-DD"),
+            Some(json!({"field": field, "value": value, "error": e.to_string()})),
+        )
+    })
+}
+
+fn check_plan_range(from: chrono::NaiveDate, to: chrono::NaiveDate) -> Result<(), McpError> {
+    if to < from {
+        return Err(McpError::invalid_params(
+            "end_date must not be before date",
+            Some(json!({"date": from, "end_date": to})),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_ingredient(ing: &RecipeStepIngredientInput) -> Result<(), String> {
     let has_food = ing.food.as_deref().is_some_and(|f| !f.trim().is_empty());
     match &ing.header {
@@ -1012,6 +1053,26 @@ async fn sync_category_order(
         .map_err(|e| e.to_string())
 }
 
+/// Replace a meal plan's shopping list entries with those of its current recipe.
+async fn replace_meal_plan_shopping(
+    client: &TandoorClient,
+    plan: &crate::client::types::MealPlan,
+) -> anyhow::Result<()> {
+    for group in client.api_list_all("shopping-list-recipe").await? {
+        if group["mealplan"].as_i64() == Some(plan.id as i64) {
+            client
+                .api_delete("shopping-list-recipe", group["id"].as_i64().unwrap_or(0))
+                .await?;
+        }
+    }
+    if let Some(recipe) = &plan.recipe {
+        client
+            .add_meal_plan_to_shopping(recipe.id, plan.id, plan.servings)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Finds a recipe group on the shopping list by recipe name or group ID. Returns the
 /// raw group and its view.
 async fn find_recipe_group(
@@ -1094,15 +1155,20 @@ async fn resolve_shopping_lists(
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct GetShoppingListParams {
-    #[serde(default = "default_format")]
-    pub format: String,
+    /// `flat` (default): one list of items. `grouped`: unchecked and checked items separately
+    #[serde(default)]
+    pub format: ShoppingListFormat,
     /// Only items on this named shopping list (name or ID)
     #[serde(default)]
     pub shopping_list: Option<NameOrId>,
 }
 
-fn default_format() -> String {
-    "flat".to_string()
+#[derive(Debug, Default, PartialEq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ShoppingListFormat {
+    #[default]
+    Flat,
+    Grouped,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -1154,9 +1220,25 @@ pub struct UpdatePantryItem {
     pub food: String,
     /// Whether the food is on hand
     pub available: bool,
-    /// Supermarket category to assign if the food has to be created (e.g. "Produce")
+    /// Supermarket category to assign (e.g. "Produce"); created if it doesn't exist
     #[serde(default)]
     pub supermarket_category: Option<String>,
+    /// Pantry location to store it in (default "Pantry"), e.g. "Fridge" or "Freezer";
+    /// created if it doesn't exist. Used when a new Pantry entry is created.
+    #[serde(default)]
+    pub location: Option<String>,
+    /// Shelf/section within the location, e.g. "Spices"
+    #[serde(default)]
+    pub sub_location: Option<String>,
+    /// Amount on hand (default 1 for new entries)
+    #[serde(default)]
+    pub amount: Option<f64>,
+    /// Unit for the amount, e.g. "jar" or "lb" (default "pcs" for new entries)
+    #[serde(default)]
+    pub unit: Option<String>,
+    /// Expiry date, YYYY-MM-DD
+    #[serde(default)]
+    pub expires: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -1165,6 +1247,271 @@ pub struct UpdatePantryParams {
     /// Create foods that don't exist yet when marking them available (default true)
     #[serde(default)]
     pub create_missing: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct GetInventoryParams {
+    /// Only this location, e.g. "Fridge" (case-insensitive)
+    #[serde(default)]
+    pub location: Option<String>,
+    /// Only entries that expire within this many days (including already expired ones)
+    #[serde(default)]
+    pub expiring_within_days: Option<i64>,
+}
+
+const DEFAULT_INVENTORY_LOCATION: &str = "Pantry";
+const DEFAULT_INVENTORY_UNIT: &str = "pcs";
+
+/// The location name to use for an item: the one given, or "Pantry".
+fn inventory_location_name(location: Option<&str>) -> &str {
+    location
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .unwrap_or(DEFAULT_INVENTORY_LOCATION)
+}
+
+fn find_inventory_location<'a>(
+    locations: &'a [crate::client::types::InventoryLocation],
+    name: &str,
+) -> Option<&'a crate::client::types::InventoryLocation> {
+    let name = name.trim();
+    locations
+        .iter()
+        .find(|l| l.name.trim().eq_ignore_ascii_case(name))
+}
+
+/// What `update_pantry` should do to a food's Pantry entries.
+#[derive(Debug, PartialEq)]
+enum InventoryAction {
+    Create,
+    /// PATCH this entry with this body
+    Update(i32, serde_json::Value),
+    /// Delete these entries
+    Remove(Vec<i32>),
+    Unchanged,
+}
+
+/// Decides how to bring a food's Pantry entries in line with an `update_pantry` item.
+/// An existing entry is only changed for the fields the item actually sets, so marking
+/// a food available again never creates a duplicate. `unit` is the already-resolved
+/// unit name, if the item gave one.
+fn plan_inventory_action(
+    existing: &[&crate::client::types::InventoryEntry],
+    item: &UpdatePantryItem,
+    unit: Option<&str>,
+) -> InventoryAction {
+    if !item.available {
+        return if existing.is_empty() {
+            InventoryAction::Unchanged
+        } else {
+            InventoryAction::Remove(existing.iter().map(|e| e.id).collect())
+        };
+    }
+    let Some(entry) = existing.first() else {
+        return InventoryAction::Create;
+    };
+    let mut patch = serde_json::Map::new();
+    if let Some(amount) = item.amount {
+        if (amount - entry.amount).abs() > f64::EPSILON {
+            patch.insert("amount".into(), json!(amount));
+        }
+    }
+    if let Some(sub) = item.sub_location.as_deref().map(str::trim) {
+        if entry.sub_location.as_deref().unwrap_or("") != sub {
+            patch.insert("sub_location".into(), json!(sub));
+        }
+    }
+    if let Some(expires) = item.expires.as_deref().map(str::trim) {
+        if entry.expires.as_deref() != Some(expires) {
+            patch.insert("expires".into(), json!(expires));
+        }
+    }
+    if let Some(unit) = unit {
+        let same = entry
+            .unit
+            .as_ref()
+            .is_some_and(|u| u.name.eq_ignore_ascii_case(unit));
+        if !same {
+            patch.insert("unit".into(), json!({"name": unit}));
+        }
+    }
+    if patch.is_empty() {
+        InventoryAction::Unchanged
+    } else {
+        InventoryAction::Update(entry.id, serde_json::Value::Object(patch))
+    }
+}
+
+/// True if `expires` (YYYY-MM-DD) is on or before `today + days`. Already expired
+/// entries count; entries without a (valid) date never do.
+fn expires_within(expires: Option<&str>, today: chrono::NaiveDate, days: i64) -> bool {
+    expires
+        .and_then(|e| chrono::NaiveDate::parse_from_str(e.trim(), "%Y-%m-%d").ok())
+        .is_some_and(|date| date <= today + chrono::Duration::days(days))
+}
+
+/// Pantry state, loaded once per `update_pantry` call and kept current as it changes.
+struct PantryInventory {
+    locations: Vec<crate::client::types::InventoryLocation>,
+    entries: Vec<crate::client::types::InventoryEntry>,
+    units: Vec<crate::client::types::Unit>,
+    household: Option<serde_json::Value>,
+}
+
+impl PantryInventory {
+    async fn load(client: &TandoorClient) -> anyhow::Result<Self> {
+        Ok(Self {
+            locations: client.list_inventory_locations().await?,
+            entries: client.list_inventory_entries().await?,
+            units: client.list_all_units().await?,
+            household: None,
+        })
+    }
+
+    /// The location with this name, created under the user's household if it's new.
+    async fn location(
+        &mut self,
+        client: &TandoorClient,
+        name: &str,
+    ) -> anyhow::Result<crate::client::types::InventoryLocation> {
+        if let Some(location) = find_inventory_location(&self.locations, name) {
+            return Ok(location.clone());
+        }
+        if self.household.is_none() {
+            self.household = client.api_list_all("household").await?.into_iter().next();
+        }
+        let Some(household) = self.household.clone() else {
+            anyhow::bail!("No household found to create location '{name}' in");
+        };
+        let body = json!({
+            "name": name.trim(),
+            "is_freezer": name.to_lowercase().contains("freezer"),
+            "household": {"id": household["id"], "name": household["name"]},
+        });
+        let created: crate::client::types::InventoryLocation =
+            serde_json::from_value(client.api_create("inventory-location", body).await?)?;
+        self.locations.push(created.clone());
+        Ok(created)
+    }
+
+    /// Brings the food's Pantry entries in line with the item. Returns what happened
+    /// (created/updated/removed/unchanged) and the location involved, if any.
+    async fn apply(
+        &mut self,
+        client: &TandoorClient,
+        food_id: i32,
+        food_name: &str,
+        item: &UpdatePantryItem,
+    ) -> anyhow::Result<(&'static str, Option<String>)> {
+        let unit = item
+            .unit
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(|u| resolve_unit_name(u, &self.units));
+        let (action, existing_location) = {
+            let existing: Vec<&crate::client::types::InventoryEntry> = self
+                .entries
+                .iter()
+                .filter(|e| e.food_id() == Some(food_id))
+                .collect();
+            (
+                plan_inventory_action(&existing, item, unit.as_deref()),
+                existing.first().map(|e| e.location_name().to_string()),
+            )
+        };
+
+        match action {
+            InventoryAction::Create => {
+                let location = self
+                    .location(client, inventory_location_name(item.location.as_deref()))
+                    .await?;
+                let unit =
+                    unit.unwrap_or_else(|| resolve_unit_name(DEFAULT_INVENTORY_UNIT, &self.units));
+                let mut body = json!({
+                    "inventory_location": location,
+                    "food": {"id": food_id, "name": food_name},
+                    "unit": {"name": unit},
+                    "amount": item.amount.unwrap_or(1.0),
+                });
+                if let Some(sub) = item.sub_location.as_deref().map(str::trim) {
+                    body["sub_location"] = json!(sub);
+                }
+                if let Some(expires) = item.expires.as_deref().map(str::trim) {
+                    body["expires"] = json!(expires);
+                }
+                let created = client.api_create("inventory-entry", body).await?;
+                self.entries.push(serde_json::from_value(created)?);
+                Ok(("created", Some(location.name)))
+            }
+            InventoryAction::Update(id, patch) => {
+                let updated: crate::client::types::InventoryEntry = serde_json::from_value(
+                    client
+                        .api_update("inventory-entry", id as i64, patch)
+                        .await?,
+                )?;
+                let location = updated.location_name().to_string();
+                if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+                    *entry = updated;
+                }
+                Ok(("updated", Some(location)))
+            }
+            InventoryAction::Remove(ids) => {
+                for id in &ids {
+                    client.api_delete("inventory-entry", *id as i64).await?;
+                }
+                self.entries.retain(|e| !ids.contains(&e.id));
+                Ok(("removed", existing_location))
+            }
+            InventoryAction::Unchanged => Ok(("unchanged", existing_location)),
+        }
+    }
+}
+
+/// Groups Pantry entries by location, then sub-location, both sorted by name.
+fn group_inventory(entries: &[&crate::client::types::InventoryEntry]) -> serde_json::Value {
+    use std::collections::BTreeMap;
+    let mut groups: BTreeMap<String, (bool, BTreeMap<String, Vec<serde_json::Value>>)> =
+        BTreeMap::new();
+    for entry in entries {
+        let (_, subs) = groups
+            .entry(entry.location_name().to_string())
+            .or_insert_with(|| {
+                let freezer = entry
+                    .inventory_location
+                    .as_ref()
+                    .is_some_and(|l| l.is_freezer);
+                (freezer, BTreeMap::new())
+            });
+        subs.entry(entry.sub_location.clone().unwrap_or_default())
+            .or_default()
+            .push(json!({
+                "id": entry.id,
+                "food": entry.food.as_ref().map(|f| f.name.as_str()),
+                "amount": entry.amount,
+                "unit": entry.unit.as_ref().map(|u| u.name.as_str()),
+                "expires": entry.expires,
+                "note": entry.note,
+            }));
+    }
+    let locations: Vec<serde_json::Value> = groups
+        .into_iter()
+        .map(|(location, (is_freezer, subs))| {
+            let sub_locations: Vec<serde_json::Value> = subs
+                .into_iter()
+                .map(|(sub, mut items)| {
+                    items.sort_by(|a, b| {
+                        let name =
+                            |v: &serde_json::Value| v["food"].as_str().unwrap_or("").to_lowercase();
+                        name(a).cmp(&name(b))
+                    });
+                    json!({"sub_location": sub, "items": items})
+                })
+                .collect();
+            json!({"location": location, "is_freezer": is_freezer, "sub_locations": sub_locations})
+        })
+        .collect();
+    serde_json::Value::Array(locations)
 }
 
 /// Case-insensitive name match that also treats simple "s"/"es" plurals as equal,
@@ -1469,15 +1816,37 @@ pub struct GetMealPlansParams {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct CreateMealPlanParams {
+    /// Recipe to plan; omit for a free-text entry and set `title` instead
     #[serde(default)]
     pub recipe_id: Option<i32>,
     #[serde(default)]
     pub title: Option<String>,
-    pub servings: i32,
-    pub date: String, // YYYY-MM-DD format
+    pub servings: f64,
+    /// Start date, YYYY-MM-DD
+    pub date: String,
+    /// Last day for a multi-day plan, YYYY-MM-DD (defaults to `date`)
+    #[serde(default)]
+    pub end_date: Option<String>,
+    /// Meal type ID from get_meal_types
     pub meal_type: i32,
     #[serde(default)]
     pub note: Option<String>,
+    /// Add the recipe's ingredients to the shopping list (default true). Only set
+    /// false when the user says not to shop for this meal.
+    #[serde(default)]
+    pub add_to_shopping_list: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct CreateMealTypeParams {
+    /// e.g. "Breakfast", "Lunch", "Dinner"
+    pub name: String,
+    /// Default time of day, HH:MM (24-hour)
+    #[serde(default)]
+    pub time: Option<String>,
+    /// Hex color, e.g. "#ffc107"
+    #[serde(default)]
+    pub color: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -1493,10 +1862,14 @@ pub struct UpdateMealPlanParams {
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
-    pub servings: Option<i32>,
-    /// YYYY-MM-DD format
+    pub servings: Option<f64>,
+    /// New start date, YYYY-MM-DD; also moves the end date unless `end_date` is given
     #[serde(default)]
     pub date: Option<String>,
+    /// New last day for a multi-day plan, YYYY-MM-DD
+    #[serde(default)]
+    pub end_date: Option<String>,
+    /// Meal type ID from get_meal_types
     #[serde(default)]
     pub meal_type: Option<i32>,
     #[serde(default)]
@@ -1572,8 +1945,6 @@ pub struct UpdateRecipeParams {
     pub waiting_time: Option<i64>,
     #[serde(default)]
     pub source_url: Option<String>,
-    #[serde(default)]
-    pub source_title: Option<String>,
     /// Edit specific existing steps (instruction, name, time, and that step's ingredients).
     /// Steps not listed are left untouched. Preferred way to change steps.
     #[serde(default)]
@@ -1739,9 +2110,6 @@ pub fn find_duplicate_food_groups(
 pub struct AddMealPlanToShoppingListParams {
     pub from_date: String,
     pub to_date: String,
-    /// Leave out foods marked on hand in the pantry (default true)
-    #[serde(default)]
-    pub skip_on_hand: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -2132,6 +2500,7 @@ impl TandoorMcpServer {
                     "total_time": recipe.working_time.unwrap_or(0) + recipe.waiting_time.unwrap_or(0),
                     "keywords": recipe.keywords.into_iter().map(|k| k.name).collect::<Vec<String>>(),
                     "image": recipe.image,
+                    "source_url": recipe.source_url,
                     "nutrition": recipe.nutrition,
                     "created": recipe.created,
                     "updated": recipe.updated,
@@ -2253,7 +2622,7 @@ impl TandoorMcpServer {
     }
 
     #[tool(
-        description = "Import a recipe from a URL. Tandoor will scrape and parse the page. Returns the imported recipe or an error message if the site is not supported.",
+        description = "Import a recipe from a URL and save it to Tandoor. Tandoor scrapes and parses the page; the recipe is then created with its steps, ingredients, keywords, source URL and photo. Returns the new recipe's ID, or an error if the site can't be scraped (many sites block it). `possible_duplicates` lists existing recipes Tandoor thinks match.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2273,37 +2642,97 @@ impl TandoorMcpServer {
             }
         };
 
-        match client.import_recipe_from_url(&params.url).await {
-            Ok(result) => {
-                if result.error {
-                    Ok(CallToolResult::error(vec![Content::text(
-                        json!({
-                            "error": "Import failed",
-                            "message": result.msg,
-                            "duplicates": result.duplicates,
-                        })
-                        .to_string(),
-                    )]))
-                } else {
-                    Ok(CallToolResult::success(vec![Content::text(
-                        json!({
-                            "message": result.msg,
-                            "recipe_id": result.recipe_id,
-                            "recipe": result.recipe,
-                        })
-                        .to_string(),
-                    )]))
-                }
-            }
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(
-                json!({"error": "Failed to import recipe", "details": e.to_string()}).to_string(),
-            )])),
+        let fail = |error: &str, details: String| {
+            Ok(CallToolResult::error(vec![Content::text(
+                json!({"error": error, "details": details}).to_string(),
+            )]))
+        };
+        let parsed = match client.import_recipe_from_url(params.url.trim()).await {
+            Ok(parsed) => parsed,
+            Err(e) => return fail("Failed to import recipe", e.to_string()),
+        };
+        if parsed.error {
+            return Ok(CallToolResult::error(vec![Content::text(
+                json!({
+                    "error": "Import failed",
+                    "message": parsed.msg,
+                    "duplicates": parsed.duplicates,
+                })
+                .to_string(),
+            )]));
         }
+        let possible_duplicates: Vec<serde_json::Value> = parsed
+            .duplicates
+            .iter()
+            .map(|d| json!({"id": d["id"], "name": d["name"]}))
+            .collect();
+
+        // recipe-from-source only parses the page; the recipe still has to be saved
+        let Some(mut recipe) = parsed.recipe else {
+            return fail(
+                "Import failed",
+                format!("Tandoor parsed nothing from the page: {}", parsed.msg),
+            );
+        };
+        let image_url = recipe
+            .as_object_mut()
+            .and_then(|r| r.remove("image_url"))
+            .and_then(|v| v.as_str().map(str::to_string))
+            .filter(|u| !u.is_empty());
+        prepare_parsed_recipe(&mut recipe);
+
+        let created = match client.api_create("recipe", recipe).await {
+            Ok(created) => created,
+            Err(e) => {
+                return fail(
+                    "Parsed the page but failed to save the recipe",
+                    e.to_string(),
+                )
+            }
+        };
+        let recipe_id = created["id"].as_i64().unwrap_or_default() as i32;
+
+        // Best effort: a missing photo shouldn't fail an otherwise good import
+        let image = match image_url {
+            None => json!("none found on the page"),
+            Some(url) => match client.download_image(&url).await {
+                Ok((bytes, extension)) => {
+                    match client
+                        .upload_recipe_image(recipe_id, bytes, extension)
+                        .await
+                    {
+                        Ok(_) => json!("added"),
+                        Err(e) => json!(format!("not added: {e}")),
+                    }
+                }
+                Err(e) => json!(format!("not added: {e}")),
+            },
+        };
+
+        let steps = created["steps"].as_array().cloned().unwrap_or_default();
+        let ingredient_count: usize = steps
+            .iter()
+            .map(|s| s["ingredients"].as_array().map_or(0, Vec::len))
+            .sum();
+        tool_ok(json!({
+            "id": recipe_id,
+            "name": created["name"],
+            "servings": created["servings"],
+            "source_url": created["source_url"],
+            "steps": steps.len(),
+            "ingredients": ingredient_count,
+            "keywords": created["keywords"]
+                .as_array()
+                .map(|k| k.iter().map(|k| k["name"].clone()).collect::<Vec<_>>()),
+            "image": image,
+            "possible_duplicates": possible_duplicates,
+            "message": "Recipe imported and saved",
+        }))
     }
 
     // Shopping list tools
     #[tool(
-        description = "Add items to the shopping list in plain words, e.g. items: [\"3 lemons\", \"2 lb chicken thighs\", \"milk\", \"1/2 cup parsley\", \"a dozen eggs\"]. Amount and unit are read from the text; foods are matched by name (plurals included) and created if new. If the same food and unit is already on the list it increases that line instead of adding a duplicate (merge_with_existing, default true). For a recipe's ingredients use add_recipe_to_shopping_list.",
+        description = "Add items to the shopping list in plain words, e.g. items: [\"3 lemons\", \"2 lb chicken thighs\", \"milk\", \"1/2 cup parsley\", \"a dozen eggs\"]. Amount and unit are read from the text; foods are matched by name (plurals included) and created if new. If the same food and unit is already on the list it increases that line instead of adding a duplicate (merge_with_existing, default true). For a recipe's ingredients use add_recipe_to_shopping_list. Never use this for a meal plan's ingredients: create_meal_plan already adds them.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2550,7 +2979,7 @@ impl TandoorMcpServer {
                     })
                     .collect();
 
-                let result = if params.format == "grouped" {
+                let result = if params.format == ShoppingListFormat::Grouped {
                     let mut unchecked = Vec::new();
                     let mut checked = Vec::new();
 
@@ -2858,14 +3287,15 @@ impl TandoorMcpServer {
                     .map(|plan| {
                         json!({
                             "id": plan.id,
-                            "date": plan.date,
+                            "date": plan.date(),
+                            "end_date": plan.end_date(),
                             "meal_type": plan.meal_type.name,
+                            "meal_type_id": plan.meal_type.id,
                             "recipe_id": plan.recipe.as_ref().map(|r| r.id),
                             "recipe_name": plan.recipe.as_ref().map(|r| &r.name),
                             "title": plan.title,
                             "servings": plan.servings,
-                            "note": plan.note,
-                            "created": plan.created
+                            "note": plan.note
                         })
                     })
                     .collect();
@@ -2894,7 +3324,7 @@ impl TandoorMcpServer {
     }
 
     #[tool(
-        description = "Create a new meal plan",
+        description = "Create a meal plan entry for a recipe (or a free-text title) on a date. Get meal_type IDs from get_meal_types. For a recipe, this ALSO adds its ingredients to the shopping list (scaled to servings, skipping pantry items), linked to the plan so update_meal_plan rescales them and delete_meal_plan removes them. Do NOT add the recipe's ingredients yourself with add_to_shopping_list or add_recipe_to_shopping_list — that would put them on the list twice.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2922,36 +3352,68 @@ impl TandoorMcpServer {
             }
         };
 
-        let date = chrono::NaiveDate::parse_from_str(&params.date, "%Y-%m-%d").map_err(|e| {
-            McpError::invalid_params(
-                "Invalid date format",
-                Some(serde_json::json!({"error": e.to_string()})),
-            )
-        })?;
+        let from_date = parse_plan_date("date", &params.date)?;
+        let to_date = match params.end_date.as_deref() {
+            Some(end) => parse_plan_date("end_date", end)?,
+            None => from_date,
+        };
+        check_plan_range(from_date, to_date)?;
+
+        // Tandoor answers an unknown meal type with a bare 500, so check it first
+        if let Ok(types) = client.get_meal_types().await {
+            if !types.results.iter().any(|mt| mt.id == params.meal_type) {
+                let available: Vec<serde_json::Value> = types
+                    .results
+                    .iter()
+                    .map(|mt| json!({"id": mt.id, "name": mt.name}))
+                    .collect();
+                let suggestion = if available.is_empty() {
+                    "No meal types exist yet; create one with create_meal_type (e.g. \"Dinner\")"
+                } else {
+                    "Use one of the available meal type IDs, or create one with create_meal_type"
+                };
+                return Ok(CallToolResult::error(vec![Content::text(
+                    json!({
+                        "error": format!("Meal type {} does not exist", params.meal_type),
+                        "available_meal_types": available,
+                        "suggestion": suggestion,
+                        "success": false
+                    })
+                    .to_string(),
+                )]));
+            }
+        }
 
         let request = crate::client::types::CreateMealPlanRequest {
             recipe: params.recipe_id,
             title: params.title,
             servings: params.servings,
-            date,
+            from_date,
+            to_date,
             meal_type: params.meal_type,
             note: params.note,
+            addshopping: params.add_to_shopping_list.unwrap_or(true),
         };
 
         match client.create_meal_plan(request).await {
             Ok(meal_plan) => {
                 let result = json!({
                     "id": meal_plan.id,
-                    "date": meal_plan.date,
+                    "date": meal_plan.date(),
+                    "end_date": meal_plan.end_date(),
                     "meal_type": meal_plan.meal_type.name,
                     "recipe_id": meal_plan.recipe.as_ref().map(|r| r.id),
                     "recipe_name": meal_plan.recipe.as_ref().map(|r| &r.name),
                     "title": meal_plan.title,
                     "servings": meal_plan.servings,
                     "note": meal_plan.note,
-                    "created": meal_plan.created,
+                    "on_shopping_list": meal_plan.shopping,
                     "success": true,
-                    "message": "Meal plan created successfully"
+                    "message": if meal_plan.shopping {
+                        "Meal plan created and its ingredients added to the shopping list. Nothing else to add."
+                    } else {
+                        "Meal plan created (not added to the shopping list)"
+                    }
                 });
 
                 Ok(CallToolResult::success(vec![Content::text(
@@ -2972,7 +3434,7 @@ impl TandoorMcpServer {
     }
 
     #[tool(
-        description = "Update fields on an existing meal plan (recipe, title, servings, date, meal_type, note) without deleting and recreating it",
+        description = "Update fields on an existing meal plan (recipe, title, servings, date, end_date, meal_type, note) without deleting and recreating it. If the plan is on the shopping list, its entries follow automatically (rescaled for new servings, replaced for a new recipe); don't edit them yourself.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2993,6 +3455,18 @@ impl TandoorMcpServer {
             }
         };
 
+        let current = match client.get_meal_plan(params.id).await {
+            Ok(plan) => plan,
+            Err(e) => {
+                return Ok(CallToolResult::error(vec![Content::text(
+                    json!({"error": "Failed to get meal plan", "details": e.to_string()})
+                        .to_string(),
+                )]));
+            }
+        };
+        let old_recipe = current.recipe.as_ref().map(|r| r.id);
+        let recipe_changed = params.recipe_id.is_some() && params.recipe_id != old_recipe;
+
         let mut body = serde_json::Map::new();
         if let Some(v) = params.recipe_id {
             body.insert("recipe".to_string(), json!(v));
@@ -3000,20 +3474,31 @@ impl TandoorMcpServer {
         if let Some(v) = params.title {
             body.insert("title".to_string(), json!(v));
         }
-        if let Some(v) = params.servings {
-            body.insert("servings".to_string(), json!(v));
+        // Tandoor errors (500) on an update without servings once the plan is on the
+        // shopping list, so always send them
+        let servings = params.servings.unwrap_or(current.servings);
+        body.insert("servings".to_string(), json!(servings));
+        // Tandoor silently ignores a `date` key, so set from_date/to_date. Moving the
+        // start without an explicit end keeps the plan single-day on the new date.
+        let from_date = params
+            .date
+            .as_deref()
+            .map(|d| parse_plan_date("date", d))
+            .transpose()?;
+        let to_date = params
+            .end_date
+            .as_deref()
+            .map(|d| parse_plan_date("end_date", d))
+            .transpose()?
+            .or(from_date);
+        if let (Some(from), Some(to)) = (from_date, to_date) {
+            check_plan_range(from, to)?;
         }
-        if let Some(v) = params.date {
-            let date = match chrono::NaiveDate::parse_from_str(&v, "%Y-%m-%d") {
-                Ok(d) => d,
-                Err(e) => {
-                    return Err(McpError::invalid_params(
-                        "Invalid date format",
-                        Some(serde_json::json!({"error": e.to_string()})),
-                    ));
-                }
-            };
-            body.insert("date".to_string(), json!(date));
+        if let Some(v) = from_date {
+            body.insert("from_date".to_string(), json!(v));
+        }
+        if let Some(v) = to_date {
+            body.insert("to_date".to_string(), json!(v));
         }
         if let Some(v) = params.meal_type {
             body.insert("meal_type".to_string(), json!(v));
@@ -3022,32 +3507,53 @@ impl TandoorMcpServer {
             body.insert("note".to_string(), json!(v));
         }
 
-        match client
+        let mut meal_plan = match client
             .update_meal_plan(params.id, serde_json::Value::Object(body))
             .await
         {
-            Ok(meal_plan) => Ok(CallToolResult::success(vec![Content::text(
-                serde_json::to_string_pretty(&json!({
-                    "id": meal_plan.id,
-                    "date": meal_plan.date,
-                    "meal_type": meal_plan.meal_type.name,
-                    "recipe_id": meal_plan.recipe.as_ref().map(|r| r.id),
-                    "recipe_name": meal_plan.recipe.as_ref().map(|r| &r.name),
-                    "title": meal_plan.title,
-                    "servings": meal_plan.servings,
-                    "note": meal_plan.note
-                }))
-                .unwrap(),
-            )])),
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(
-                json!({"error": "Failed to update meal plan", "details": e.to_string()})
+            Ok(plan) => plan,
+            Err(e) => {
+                return Ok(CallToolResult::error(vec![Content::text(
+                    json!({"error": "Failed to update meal plan", "details": e.to_string()})
+                        .to_string(),
+                )]));
+            }
+        };
+
+        // Tandoor keeps the old recipe's shopping entries when the recipe changes,
+        // so swap them for the new recipe's
+        if recipe_changed && current.shopping {
+            if let Err(e) = replace_meal_plan_shopping(&client, &meal_plan).await {
+                return Ok(CallToolResult::error(vec![Content::text(
+                    json!({
+                        "error": "Meal plan updated, but its shopping list entries still belong to the old recipe",
+                        "details": e.to_string()
+                    })
                     .to_string(),
-            )])),
+                )]));
+            }
+            meal_plan.shopping = true;
         }
+
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::to_string_pretty(&json!({
+                "id": meal_plan.id,
+                "date": meal_plan.date(),
+                "end_date": meal_plan.end_date(),
+                "meal_type": meal_plan.meal_type.name,
+                "recipe_id": meal_plan.recipe.as_ref().map(|r| r.id),
+                "recipe_name": meal_plan.recipe.as_ref().map(|r| &r.name),
+                "title": meal_plan.title,
+                "servings": meal_plan.servings,
+                "note": meal_plan.note,
+                "on_shopping_list": meal_plan.shopping
+            }))
+            .unwrap(),
+        )]))
     }
 
     #[tool(
-        description = "Delete a meal plan",
+        description = "Delete a meal plan. Its shopping list entries are removed with it.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -3103,7 +3609,61 @@ impl TandoorMcpServer {
     }
 
     #[tool(
-        description = "Get available meal types",
+        description = "Create a meal type (e.g. Breakfast, Lunch, Dinner) for meal plans. If one with the same name exists, Tandoor returns it instead of creating a duplicate.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn create_meal_type(
+        &self,
+        Parameters(params): Parameters<CreateMealTypeParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = auth_or_return!(self);
+        let name = params.name.trim();
+        if name.is_empty() {
+            return Err(McpError::invalid_params("name must not be empty", None));
+        }
+        let mut body = json!({"name": name});
+        if let Some(time) = params
+            .time
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            let parsed = chrono::NaiveTime::parse_from_str(time, "%H:%M")
+                .or_else(|_| chrono::NaiveTime::parse_from_str(time, "%H:%M:%S"))
+                .map_err(|_| {
+                    McpError::invalid_params(
+                        "Invalid time: expected HH:MM",
+                        Some(json!({"value": time})),
+                    )
+                })?;
+            body["time"] = json!(parsed.format("%H:%M:%S").to_string());
+        }
+        if let Some(color) = params
+            .color
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            body["color"] = json!(color);
+        }
+        match client.api_create("meal-type", body).await {
+            Ok(mt) => tool_ok(json!({
+                "id": mt["id"],
+                "name": mt["name"],
+                "time": mt["time"],
+                "color": mt["color"]
+            })),
+            Err(e) => tool_err("Failed to create meal type", e),
+        }
+    }
+
+    #[tool(
+        description = "Get available meal types (IDs for create_meal_plan). A new Tandoor has none; add them with create_meal_type",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_meal_types(&self) -> Result<CallToolResult, McpError> {
@@ -3135,7 +3695,8 @@ impl TandoorMcpServer {
                             "name": meal_type.name,
                             "order": meal_type.order,
                             "icon": meal_type.icon,
-                            "color": meal_type.color
+                            "color": meal_type.color,
+                            "time": meal_type.time
                         })
                     })
                     .collect();
@@ -3517,7 +4078,7 @@ impl TandoorMcpServer {
 
     // Inventory management tools
     #[tool(
-        description = "Update pantry inventory status (on hand / not on hand). Tandoor tracks only whether a food is on hand, not how much. Foods are matched by exact name or plural (case-insensitive); foods that don't exist yet are created when marked available, unless create_missing is false.",
+        description = "Mark foods as on hand or not, and keep Tandoor's Pantry in sync. available:true sets the food's on-hand flag and adds it to the Pantry (location defaults to \"Pantry\"; amount 1 and unit \"pcs\" unless given); if it's already in the Pantry, only the amount/unit/sub_location/expires you pass are updated, so no duplicates. available:false clears the flag and removes its Pantry entries. Foods are matched by exact name or plural (case-insensitive); foods that don't exist yet are created when marked available, unless create_missing is false. On Tandoor versions without the Pantry/Inventory feature only the on-hand flag changes.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -3529,111 +4090,196 @@ impl TandoorMcpServer {
         &self,
         Parameters(params): Parameters<UpdatePantryParams>,
     ) -> Result<CallToolResult, McpError> {
-        // Ensure we're authenticated before making API calls
-        let client = match self.ensure_authenticated().await {
-            Ok(client) => client,
-            Err(e) => {
-                tracing::error!("Authentication failed in update_pantry: {}", e);
-                let error = json!({
-                    "error": "Authentication Error",
-                    "message": "Failed to authenticate with Tandoor",
-                    "details": e.to_string(),
-                    "suggestion": "Check your Tandoor credentials and server connectivity"
-                });
-                return Ok(CallToolResult::error(vec![Content::text(
-                    serde_json::to_string_pretty(&error).unwrap(),
-                )]));
-            }
-        };
+        let client = auth_or_return!(self);
 
         let mut updated = Vec::new();
         let mut errors = Vec::new();
-
         let create_missing = params.create_missing.unwrap_or(true);
 
+        // Pantry entries, loaded once for the whole call
+        let mut inventory_note = None;
+        let mut inventory = match client.inventory_supported().await {
+            Ok(true) => match PantryInventory::load(&client).await {
+                Ok(inv) => Some(inv),
+                Err(e) => return tool_err("Failed to load pantry inventory", e),
+            },
+            Ok(false) => {
+                inventory_note = Some(
+                    "This Tandoor version has no Pantry/Inventory API; only the on-hand flag was updated.",
+                );
+                None
+            }
+            Err(e) => return tool_err("Failed to check pantry inventory support", e),
+        };
+
         for item in params.items {
-            match find_food_by_name(&client, &item.food).await {
-                Ok((existing, candidates)) => {
-                    // Resolve to (food id, created), creating the food if allowed
-                    let resolved = match existing {
-                        Some(id) => Ok((id, false)),
-                        None if item.available && create_missing => {
-                            let request = crate::client::types::NewFoodRequest {
-                                name: item.food.trim().to_string(),
-                                food_onhand: true,
-                                supermarket_category: item.supermarket_category.clone().map(
-                                    |name| crate::client::types::SupermarketCategoryRef { name },
-                                ),
-                            };
-                            client
-                                .create_food(request)
-                                .await
-                                .map(|f| (f.id, true))
-                                .map_err(|e| {
-                                    json!({
-                                        "food": item.food,
-                                        "error": "Failed to create food",
-                                        "details": e.to_string()
-                                    })
-                                })
-                        }
-                        None => Err(json!({
-                            "food": item.food,
-                            "error": "Food not found",
-                            "similar_foods": candidates,
-                            "suggestion": "Use the exact name of an existing food, or mark it available with create_missing enabled to create it"
-                        })),
-                    };
-
-                    let (food_id, created) = match resolved {
-                        Ok(r) => r,
-                        Err(err) => {
-                            errors.push(err);
-                            continue;
-                        }
-                    };
-
-                    // Always patch: Tandoor's create returns an already-existing food unchanged
-                    match client
-                        .update_food_availability(food_id, item.available)
-                        .await
-                    {
-                        Ok(updated_food) => {
-                            updated.push(json!({
-                                "id": updated_food.id,
-                                "name": updated_food.name,
-                                "available": updated_food.food_onhand,
-                                "status": if created { "created" } else { "updated" }
-                            }));
-                        }
-                        Err(e) => {
-                            errors.push(json!({
-                                "food": item.food,
-                                "error": "Failed to update availability",
-                                "details": e.to_string()
-                            }));
-                        }
-                    }
+            if let Some(expires) = item.expires.as_deref() {
+                if chrono::NaiveDate::parse_from_str(expires.trim(), "%Y-%m-%d").is_err() {
+                    errors.push(json!({
+                        "food": item.food,
+                        "error": "Invalid expires date",
+                        "details": format!("'{expires}' is not YYYY-MM-DD")
+                    }));
+                    continue;
                 }
+            }
+
+            let (existing, candidates) = match find_food_by_name(&client, &item.food).await {
+                Ok(found) => found,
                 Err(e) => {
                     errors.push(json!({
                         "food": item.food,
                         "error": "Failed to search for food",
                         "details": e.to_string()
                     }));
+                    continue;
                 }
+            };
+
+            // Resolve to (food id, created), creating the food if allowed
+            let resolved = match existing {
+                Some(id) => Ok((id, false)),
+                None if item.available && create_missing => {
+                    let request = crate::client::types::NewFoodRequest {
+                        name: item.food.trim().to_string(),
+                        food_onhand: true,
+                        supermarket_category: item
+                            .supermarket_category
+                            .clone()
+                            .map(|name| crate::client::types::SupermarketCategoryRef { name }),
+                    };
+                    client
+                        .create_food(request)
+                        .await
+                        .map(|f| (f.id, true))
+                        .map_err(|e| {
+                            json!({
+                                "food": item.food,
+                                "error": "Failed to create food",
+                                "details": e.to_string()
+                            })
+                        })
+                }
+                None => Err(json!({
+                    "food": item.food,
+                    "error": "Food not found",
+                    "similar_foods": candidates,
+                    "suggestion": "Use the exact name of an existing food, or mark it available with create_missing enabled to create it"
+                })),
+            };
+            let (food_id, created) = match resolved {
+                Ok(r) => r,
+                Err(err) => {
+                    errors.push(err);
+                    continue;
+                }
+            };
+
+            // Always patch: Tandoor's create returns an already-existing food unchanged.
+            // The flag is still what recipes use for "on hand" checks.
+            let mut patch = json!({"food_onhand": item.available});
+            if let Some(category) = item
+                .supermarket_category
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+            {
+                patch["supermarket_category"] = json!({"name": category});
             }
+            let updated_food = match client.api_update("food", food_id as i64, patch).await {
+                Ok(food) => food,
+                Err(e) => {
+                    errors.push(json!({
+                        "food": item.food,
+                        "error": "Failed to update availability",
+                        "details": e.to_string()
+                    }));
+                    continue;
+                }
+            };
+            let food_name = updated_food["name"].as_str().unwrap_or(item.food.trim());
+
+            let (inventory_status, location) = match inventory.as_mut() {
+                Some(inv) => match inv.apply(&client, food_id, food_name, &item).await {
+                    Ok(outcome) => outcome,
+                    Err(e) => {
+                        errors.push(json!({
+                            "food": item.food,
+                            "error": "Updated the on-hand flag but failed to update the Pantry entry",
+                            "details": e.to_string()
+                        }));
+                        ("failed", None)
+                    }
+                },
+                None => ("unsupported", None),
+            };
+
+            updated.push(json!({
+                "id": updated_food["id"],
+                "food": updated_food["name"],
+                "on_hand": updated_food["food_onhand"],
+                "category": updated_food["supermarket_category"]["name"],
+                "status": if created { "created" } else { "updated" },
+                "inventory": inventory_status,
+                "location": location,
+            }));
         }
 
-        let result = json!({
+        let mut result = json!({
             "updated": updated,
             "errors": errors,
             "summary": format!("Updated {} items, {} errors", updated.len(), errors.len())
         });
+        if let Some(note) = inventory_note {
+            result["note"] = json!(note);
+        }
+        tool_ok(result)
+    }
 
-        Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string_pretty(&result).unwrap(),
-        )]))
+    #[tool(
+        description = "List what's in the Pantry (Tandoor's inventory), grouped by location and sub-location: food, amount, unit, and expiry date. Optionally filter by location or to items expiring within N days.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_inventory(
+        &self,
+        Parameters(params): Parameters<GetInventoryParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = auth_or_return!(self);
+        match client.inventory_supported().await {
+            Ok(true) => {}
+            Ok(false) => {
+                return tool_err(
+                    "Inventory not supported",
+                    "This Tandoor version has no Pantry/Inventory API; use search_foods to see which foods are on hand",
+                )
+            }
+            Err(e) => return tool_err("Failed to check inventory support", e),
+        }
+        let entries = match client.list_inventory_entries().await {
+            Ok(e) => e,
+            Err(e) => return tool_err("Failed to get inventory", e),
+        };
+
+        let today = chrono::Local::now().date_naive();
+        let location = params
+            .location
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty());
+        let selected: Vec<&crate::client::types::InventoryEntry> = entries
+            .iter()
+            .filter(|e| location.is_none_or(|l| e.location_name().eq_ignore_ascii_case(l)))
+            .filter(|e| {
+                params
+                    .expiring_within_days
+                    .is_none_or(|days| expires_within(e.expires.as_deref(), today, days))
+            })
+            .collect();
+
+        tool_ok(json!({
+            "total": selected.len(),
+            "locations": group_inventory(&selected),
+        }))
     }
 
     // Recipe history tools
@@ -3667,19 +4313,36 @@ impl TandoorMcpServer {
             .await
         {
             Ok(response) => {
+                // Current Tandoor only sends recipe IDs, so look each name up once
+                let mut names: std::collections::HashMap<i32, Option<String>> =
+                    std::collections::HashMap::new();
+                for log in &response.results {
+                    if log.recipe_name().is_some() {
+                        continue;
+                    }
+                    let Some(id) = log.recipe_id() else { continue };
+                    if let std::collections::hash_map::Entry::Vacant(slot) = names.entry(id) {
+                        slot.insert(client.get_recipe(id).await.ok().map(|r| r.name));
+                    }
+                }
                 let cook_log_json: Vec<serde_json::Value> = response
                     .results
-                    .into_iter()
+                    .iter()
                     .map(|log| {
+                        let recipe_id = log.recipe_id();
+                        let recipe_name = log
+                            .recipe_name()
+                            .map(str::to_string)
+                            .or_else(|| recipe_id.and_then(|id| names.get(&id).cloned().flatten()));
                         json!({
                             "id": log.id,
-                            "recipe_id": log.recipe.id,
-                            "recipe_name": log.recipe.name,
+                            "recipe_id": recipe_id,
+                            "recipe_name": recipe_name,
                             "servings": log.servings,
                             "rating": log.rating,
                             "comment": log.comment,
-                            "created": log.created,
-                            "date_cooked": log.created.format("%Y-%m-%d").to_string()
+                            "created": log.created_at,
+                            "date_cooked": log.date()
                         })
                     })
                     .collect();
@@ -3745,14 +4408,22 @@ impl TandoorMcpServer {
 
         match client.log_cooked_recipe(request).await {
             Ok(cook_log) => {
+                let recipe_name = match cook_log.recipe_name() {
+                    Some(name) => Some(name.to_string()),
+                    None => client
+                        .get_recipe(params.recipe_id)
+                        .await
+                        .ok()
+                        .map(|r| r.name),
+                };
                 let result = json!({
                     "id": cook_log.id,
-                    "recipe_id": cook_log.recipe.id,
-                    "recipe_name": cook_log.recipe.name,
+                    "recipe_id": cook_log.recipe_id(),
+                    "recipe_name": recipe_name,
                     "servings": cook_log.servings,
                     "rating": cook_log.rating,
                     "comment": cook_log.comment,
-                    "created": cook_log.created,
+                    "created": cook_log.created_at,
                     "success": true,
                     "message": "Recipe cooking logged successfully"
                 });
@@ -3775,181 +4446,186 @@ impl TandoorMcpServer {
     }
 
     #[tool(
-        description = "Get recipe suggestions based on current inventory",
+        description = "Get recipe suggestions based on what's on hand: foods in the Pantry plus foods flagged on hand. mode \"maximum-use\" (default) favours recipes that use the most of it; \"expiring\" only suggests recipes using Pantry items that expire within days_until_expiry days (default 3).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn suggest_from_inventory(
         &self,
         Parameters(params): Parameters<SuggestFromInventoryParams>,
     ) -> Result<CallToolResult, McpError> {
-        // Ensure we're authenticated before making API calls
-        let client = match self.ensure_authenticated().await {
-            Ok(client) => client,
-            Err(e) => {
-                tracing::error!("Authentication failed in suggest_from_inventory: {}", e);
-                let error = json!({
-                    "error": "Authentication Error",
-                    "message": "Failed to authenticate with Tandoor",
-                    "details": e.to_string(),
-                    "suggestion": "Check your Tandoor credentials and server connectivity"
-                });
-                return Ok(CallToolResult::error(vec![Content::text(
-                    serde_json::to_string_pretty(&error).unwrap(),
-                )]));
-            }
+        let client = auth_or_return!(self);
+
+        // On hand = every food flagged on hand, plus everything in the Pantry
+        let foods = match client.list_all_foods().await {
+            Ok(f) => f,
+            Err(e) => return tool_err("Failed to get inventory", e),
+        };
+        let entries = match client.inventory_supported().await {
+            Ok(true) => match client.list_inventory_entries().await {
+                Ok(e) => e,
+                Err(e) => return tool_err("Failed to get inventory", e),
+            },
+            Ok(false) => Vec::new(),
+            Err(e) => return tool_err("Failed to check inventory support", e),
+        };
+        let mut available: Vec<String> = foods
+            .iter()
+            .filter(|f| f.food_onhand || f.substitute_onhand)
+            .map(|f| f.name.clone())
+            .chain(
+                entries
+                    .iter()
+                    .filter_map(|e| e.food.as_ref())
+                    .map(|f| f.name.clone()),
+            )
+            .collect();
+        available.sort_by_key(|n| n.to_lowercase());
+        available.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        let available_set: std::collections::HashSet<String> =
+            available.iter().map(|n| n.to_lowercase()).collect();
+
+        let today = chrono::Local::now().date_naive();
+        let expiring_set: std::collections::HashSet<String> = entries
+            .iter()
+            .filter(|e| {
+                expires_within(e.expires.as_deref(), today, params.days_until_expiry as i64)
+            })
+            .filter_map(|e| e.food.as_ref().map(|f| f.name.to_lowercase()))
+            .collect();
+
+        if available.is_empty() {
+            return tool_ok(json!({
+                "suggestions": [],
+                "message": "No ingredients found in pantry. Update your inventory first.",
+                "mode": params.mode
+            }));
+        }
+        let expiring_mode = params.mode == "expiring";
+        if expiring_mode && expiring_set.is_empty() {
+            return tool_ok(json!({
+                "suggestions": [],
+                "message": format!(
+                    "Nothing in the Pantry expires within {} days.",
+                    params.days_until_expiry
+                ),
+                "mode": params.mode,
+                "total_available": available.len()
+            }));
+        }
+
+        let recipes = match client
+            .search_recipes(None, Some(20), None, None, None, None, None)
+            .await
+        {
+            Ok(r) => r.results,
+            Err(e) => return tool_err("Failed to search recipes", e),
         };
 
-        // Get available foods in pantry
-        match client.search_foods("", Some(100)).await {
-            Ok(foods_response) => {
-                let available_foods: Vec<&crate::client::types::Food> = foods_response
-                    .results
-                    .iter()
-                    .filter(|food| food.food_onhand || food.substitute_onhand)
-                    .collect();
+        let mut recipe_suggestions = Vec::new();
+        for recipe in recipes {
+            let Ok(detailed_recipe) = client.get_recipe(recipe.id).await else {
+                continue;
+            };
+            let mut matching_ingredients = 0;
+            let mut total_ingredients = 0;
+            let mut missing_ingredients = Vec::new();
+            let mut expiring_used = Vec::new();
 
-                if available_foods.is_empty() {
-                    let result = json!({
-                        "suggestions": [],
-                        "message": "No ingredients found in pantry. Update your inventory first.",
-                        "mode": params.mode
-                    });
-                    return Ok(CallToolResult::success(vec![Content::text(
-                        serde_json::to_string_pretty(&result).unwrap(),
-                    )]));
-                }
-
-                // Search for recipes that can use these ingredients
-                match client
-                    .search_recipes(None, Some(20), None, None, None, None, None)
-                    .await
-                {
-                    Ok(recipes_response) => {
-                        let mut recipe_suggestions = Vec::new();
-
-                        for recipe in recipes_response.results {
-                            // Get recipe details to check ingredients
-                            if let Ok(detailed_recipe) = client.get_recipe(recipe.id).await {
-                                let mut matching_ingredients = 0;
-                                let mut total_ingredients = 0;
-                                let mut missing_ingredients = Vec::new();
-
-                                for step in &detailed_recipe.steps {
-                                    for ingredient in &step.ingredients {
-                                        if !ingredient.is_header && !ingredient.no_amount {
-                                            total_ingredients += 1;
-
-                                            let ingredient_available =
-                                                available_foods.iter().any(|food| {
-                                                    food.name.to_lowercase()
-                                                        == ingredient.food_name().to_lowercase()
-                                                });
-
-                                            if ingredient_available {
-                                                matching_ingredients += 1;
-                                            } else {
-                                                missing_ingredients
-                                                    .push(ingredient.food_name().to_string());
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if total_ingredients > 0 {
-                                    let match_percentage = (matching_ingredients as f64
-                                        / total_ingredients as f64)
-                                        * 100.0;
-
-                                    // Filter based on mode
-                                    let should_include = match params.mode.as_str() {
-                                        "maximum-use" => match_percentage >= 50.0, // At least 50% match
-                                        "expiring" => {
-                                            match_percentage >= 30.0
-                                                && missing_ingredients.len() <= 3
-                                        } // Good match with few missing items
-                                        _ => match_percentage >= 60.0,
-                                    };
-
-                                    if should_include {
-                                        let reason = if params.mode == "expiring" {
-                                            format!("Uses {:.0}% of pantry ingredients, only {} missing items", match_percentage, missing_ingredients.len())
-                                        } else {
-                                            format!(
-                                                "Uses {match_percentage:.0}% of available ingredients"
-                                            )
-                                        };
-
-                                        recipe_suggestions.push(json!({
-                                            "recipe_id": recipe.id,
-                                            "recipe_name": recipe.name,
-                                            "match_percentage": match_percentage,
-                                            "matching_ingredients": matching_ingredients,
-                                            "total_ingredients": total_ingredients,
-                                            "missing_ingredients": missing_ingredients,
-                                            "reason": reason,
-                                            "total_time": recipe.working_time.unwrap_or(0) + recipe.waiting_time.unwrap_or(0)
-                                        }));
-                                    }
-                                }
-                            }
+            for step in &detailed_recipe.steps {
+                for ingredient in &step.ingredients {
+                    if ingredient.is_header || ingredient.no_amount {
+                        continue;
+                    }
+                    total_ingredients += 1;
+                    let name = ingredient.food_name().to_lowercase();
+                    if available_set.contains(&name) {
+                        matching_ingredients += 1;
+                        if expiring_set.contains(&name) {
+                            expiring_used.push(ingredient.food_name().to_string());
                         }
-
-                        // Sort by match percentage
-                        recipe_suggestions.sort_by(|a, b| {
-                            let a_match = a
-                                .get("match_percentage")
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(0.0);
-                            let b_match = b
-                                .get("match_percentage")
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(0.0);
-                            b_match
-                                .partial_cmp(&a_match)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        });
-
-                        // Take top 10
-                        recipe_suggestions.truncate(10);
-
-                        let result = json!({
-                            "suggestions": recipe_suggestions,
-                            "available_ingredients": available_foods.iter().map(|f| &f.name).collect::<Vec<_>>(),
-                            "mode": params.mode,
-                            "total_available": available_foods.len(),
-                            "message": format!("Found {} recipe suggestions using your {} available ingredients",
-                                recipe_suggestions.len(), available_foods.len())
-                        });
-
-                        Ok(CallToolResult::success(vec![Content::text(
-                            serde_json::to_string_pretty(&result).unwrap(),
-                        )]))
-                    }
-                    Err(e) => {
-                        let error = json!({
-                            "error": "Failed to search recipes",
-                            "details": e.to_string()
-                        });
-                        Ok(CallToolResult::error(vec![Content::text(
-                            error.to_string(),
-                        )]))
+                    } else {
+                        missing_ingredients.push(ingredient.food_name().to_string());
                     }
                 }
             }
-            Err(e) => {
-                let error = json!({
-                    "error": "Failed to get inventory",
-                    "details": e.to_string()
-                });
-                Ok(CallToolResult::error(vec![Content::text(
-                    error.to_string(),
-                )]))
+            if total_ingredients == 0 {
+                continue;
             }
+
+            let match_percentage = (matching_ingredients as f64 / total_ingredients as f64) * 100.0;
+            let should_include = match params.mode.as_str() {
+                "maximum-use" => match_percentage >= 50.0,
+                "expiring" => !expiring_used.is_empty(),
+                _ => match_percentage >= 60.0,
+            };
+            if !should_include {
+                continue;
+            }
+
+            let reason = if expiring_mode {
+                format!(
+                    "Uses {} soon-to-expire item(s) ({}); {} missing items",
+                    expiring_used.len(),
+                    expiring_used.join(", "),
+                    missing_ingredients.len()
+                )
+            } else {
+                format!("Uses {match_percentage:.0}% of available ingredients")
+            };
+            recipe_suggestions.push(json!({
+                "recipe_id": recipe.id,
+                "recipe_name": recipe.name,
+                "match_percentage": match_percentage,
+                "matching_ingredients": matching_ingredients,
+                "total_ingredients": total_ingredients,
+                "missing_ingredients": missing_ingredients,
+                "expiring_ingredients": expiring_used,
+                "reason": reason,
+                "total_time": recipe.working_time.unwrap_or(0) + recipe.waiting_time.unwrap_or(0)
+            }));
         }
+
+        // Most expiring items used first (expiring mode), then best match
+        recipe_suggestions.sort_by(|a, b| {
+            let key = |v: &serde_json::Value| {
+                (
+                    v["expiring_ingredients"].as_array().map_or(0, Vec::len),
+                    v["match_percentage"].as_f64().unwrap_or(0.0),
+                )
+            };
+            let (a_exp, a_match) = key(a);
+            let (b_exp, b_match) = key(b);
+            let by_expiring = if expiring_mode {
+                b_exp.cmp(&a_exp)
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            by_expiring.then(
+                b_match
+                    .partial_cmp(&a_match)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+        });
+        recipe_suggestions.truncate(10);
+
+        let mut result = json!({
+            "suggestions": recipe_suggestions,
+            "available_ingredients": available,
+            "mode": params.mode,
+            "total_available": available.len(),
+            "message": format!("Found {} recipe suggestions using your {} available ingredients",
+                recipe_suggestions.len(), available.len())
+        });
+        if expiring_mode {
+            let mut expiring: Vec<&String> = expiring_set.iter().collect();
+            expiring.sort();
+            result["expiring_soon"] = json!(expiring);
+        }
+        tool_ok(result)
     }
 
     #[tool(
-        description = "Update an existing recipe. Top-level fields (name, description, servings, cooking_time, waiting_time, source_url, source_title) change only what you pass. Keywords/tags: `add_keywords` / `remove_keywords` (by name) change just those; `replace_all_keywords` is a FULL REPLACEMENT of the keyword list. To edit steps, call get_recipe_details first and refer to steps by their step_number: `step_updates` edits specific steps and their ingredients (add_ingredients, remove_ingredients, update_ingredients to change an amount/unit/note/food in place, or replace_ingredients), `add_steps` inserts new steps, `move_steps` reorders, `remove_steps` deletes; all other steps stay untouched. An ingredient entry of {\"header\": \"For the sauce\"} is a section heading. `replace_all_steps` is a FULL REPLACEMENT that deletes every existing step and ingredient — only use it to rewrite the whole recipe. Returns the recipe's resulting steps so you can verify.",
+        description = "Update an existing recipe. Top-level fields (name, description, servings, cooking_time, waiting_time, source_url) change only what you pass. Keywords/tags: `add_keywords` / `remove_keywords` (by name) change just those; `replace_all_keywords` is a FULL REPLACEMENT of the keyword list. To edit steps, call get_recipe_details first and refer to steps by their step_number: `step_updates` edits specific steps and their ingredients (add_ingredients, remove_ingredients, update_ingredients to change an amount/unit/note/food in place, or replace_ingredients), `add_steps` inserts new steps, `move_steps` reorders, `remove_steps` deletes; all other steps stay untouched. An ingredient entry of {\"header\": \"For the sauce\"} is a section heading. `replace_all_steps` is a FULL REPLACEMENT that deletes every existing step and ingredient — only use it to rewrite the whole recipe. Returns the recipe's resulting steps so you can verify.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -3989,9 +4665,6 @@ impl TandoorMcpServer {
         }
         if let Some(v) = params.source_url {
             body.insert("source_url".to_string(), json!(v));
-        }
-        if let Some(v) = params.source_title {
-            body.insert("source_title".to_string(), json!(v));
         }
         let reject = |message: String| {
             Ok(CallToolResult::error(vec![Content::text(
@@ -4537,7 +5210,7 @@ impl TandoorMcpServer {
     }
 
     #[tool(
-        description = "Add a recipe's ingredients to the shopping list, scaled to `servings`, skipping foods already on hand in the pantry (listed in skipped_on_hand) unless include_on_hand is true. Entries are linked to the recipe in Tandoor.",
+        description = "Add a recipe's ingredients to the shopping list, scaled to `servings`, skipping foods already on hand in the pantry (listed in skipped_on_hand) unless include_on_hand is true. Entries are linked to the recipe in Tandoor. For a recipe on the meal plan, do not use this: create_meal_plan already adds it (use add_meal_plan_to_shopping_list for older plans).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -4575,46 +5248,37 @@ impl TandoorMcpServer {
         let scale = servings as f64 / base_servings as f64;
         let include_on_hand = params.include_on_hand.unwrap_or(false);
 
-        let mut ingredient_ids = Vec::new();
-        let mut adding = Vec::new();
-        let mut skipped_on_hand: Vec<String> = Vec::new();
-        for step in ordered_steps(&recipe.steps) {
-            for ing in &step.ingredients {
-                let Some(food) = ing.food.as_ref() else {
-                    continue;
-                };
-                if ing.is_header {
-                    continue;
-                }
-                if food.food_onhand && !include_on_hand {
-                    if !skipped_on_hand.contains(&food.name) {
-                        skipped_on_hand.push(food.name.clone());
-                    }
-                    continue;
-                }
-                ingredient_ids.push(ing.id);
-                adding.push(json!({
-                    "food": food.name,
+        let (ingredients, skipped_on_hand) =
+            crate::client::client::shopping_ingredients(&recipe, include_on_hand);
+        let adding: Vec<_> = ingredients
+            .iter()
+            .map(|ing| {
+                json!({
+                    "food": ing.food.as_ref().map(|f| &f.name),
                     "amount": if ing.no_amount { None } else { Some((ing.amount * scale * 100.0).round() / 100.0) },
                     "unit": ing.unit.as_ref().map(|u| &u.name)
-                }));
-            }
-        }
+                })
+            })
+            .collect();
 
-        if ingredient_ids.is_empty() {
+        if ingredients.is_empty() {
             return Ok(CallToolResult::success(vec![Content::text(
                 serde_json::to_string_pretty(&json!({
                     "recipe": recipe.name,
                     "added": [],
                     "skipped_on_hand": skipped_on_hand,
-                    "message": "Nothing to add: every ingredient is already on hand"
+                    "message": if skipped_on_hand.is_empty() {
+                        "Nothing to add: the recipe has no ingredients"
+                    } else {
+                        "Nothing to add: every ingredient is already on hand"
+                    }
                 }))
                 .unwrap(),
             )]));
         }
 
         if let Err(e) = client
-            .add_recipe_to_shopping_list(recipe.id, servings, &ingredient_ids)
+            .add_recipe_to_shopping_list(&recipe, servings as f64, None, &ingredients)
             .await
         {
             return fail(e.to_string());
@@ -4628,7 +5292,7 @@ impl TandoorMcpServer {
                 "skipped_on_hand": skipped_on_hand,
                 "message": format!(
                     "Added {} ingredients from {} ({} skipped as on hand)",
-                    ingredient_ids.len(),
+                    ingredients.len(),
                     recipe.name,
                     skipped_on_hand.len()
                 )
@@ -4739,7 +5403,7 @@ impl TandoorMcpServer {
     }
 
     #[tool(
-        description = "Add all recipe ingredients from meal plans in a date range to the shopping list. Foods already on hand are skipped (listed in skipped_on_hand) unless skip_on_hand is false.",
+        description = "Backfill: put meal plans in a date range on the shopping list if they are not on it yet (e.g. plans made in the Tandoor app, or with add_to_shopping_list false). Plans already on the list are left alone, so it is safe to call again. Not needed after create_meal_plan, which adds its plan itself.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -4772,85 +5436,52 @@ impl TandoorMcpServer {
             }
         };
 
-        let mut added = 0usize;
-        let mut skipped = 0usize;
-        let mut added_items: Vec<serde_json::Value> = Vec::new();
-        let skip_on_hand = params.skip_on_hand.unwrap_or(true);
-        let mut skipped_on_hand: Vec<String> = Vec::new();
+        let mut added: Vec<serde_json::Value> = Vec::new();
+        let mut already_on_list: Vec<serde_json::Value> = Vec::new();
+        let mut failed: Vec<serde_json::Value> = Vec::new();
+        let mut no_recipe = 0usize;
 
         for plan in &meal_plans {
-            let recipe = match &plan.recipe {
-                Some(r) => r,
-                None => {
-                    skipped += 1;
-                    continue;
-                }
+            let Some(recipe) = &plan.recipe else {
+                no_recipe += 1;
+                continue;
             };
-
-            let detailed = match client.get_recipe(recipe.id).await {
-                Ok(r) => r,
-                Err(_) => {
-                    skipped += 1;
-                    continue;
-                }
-            };
-
-            let scale = plan.servings as f64 / detailed.servings.unwrap_or(1) as f64;
-
-            for step in &detailed.steps {
-                for ingredient in &step.ingredients {
-                    let Some(food) = ingredient.food.as_ref() else {
-                        continue;
-                    };
-                    if ingredient.is_header || ingredient.no_amount {
-                        continue;
-                    }
-                    if skip_on_hand && food.food_onhand {
-                        if !skipped_on_hand.contains(&food.name) {
-                            skipped_on_hand.push(food.name.clone());
-                        }
-                        continue;
-                    }
-                    let request = crate::client::types::CreateShoppingListEntryRequest {
-                        food: food.id,
-                        unit: ingredient.unit.as_ref().map(|u| u.id),
-                        amount: (ingredient.amount * scale * 10.0).round() / 10.0,
-                    };
-                    match client.add_to_shopping_list(request).await {
-                        Ok(_) => {
-                            added += 1;
-                            added_items.push(json!({
-                                "food": food.name,
-                                "amount": (ingredient.amount * scale * 10.0).round() / 10.0,
-                                "unit": ingredient.unit.as_ref().map(|u| &u.name),
-                                "from_recipe": recipe.name
-                            }));
-                        }
-                        Err(_) => {
-                            skipped += 1;
-                        }
-                    }
-                }
+            let summary =
+                json!({"meal_plan_id": plan.id, "date": plan.date(), "recipe": recipe.name});
+            if plan.shopping {
+                already_on_list.push(summary);
+                continue;
+            }
+            match client
+                .add_meal_plan_to_shopping(recipe.id, plan.id, plan.servings)
+                .await
+            {
+                Ok(()) => added.push(summary),
+                Err(e) => failed.push(json!({"meal_plan_id": plan.id, "error": e.to_string()})),
             }
         }
 
-        Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string_pretty(&json!({
-                "added": added,
-                "skipped": skipped,
-                "meal_plans_processed": meal_plans.len(),
-                "skipped_on_hand": skipped_on_hand,
-                "items": added_items,
-                "message": format!(
-                    "Added {} ingredients to shopping list from {} meal plans ({} to {})",
-                    added,
-                    meal_plans.len(),
-                    params.from_date,
-                    params.to_date
-                )
-            }))
-            .unwrap(),
-        )]))
+        let result = json!({
+            "added": added,
+            "already_on_list": already_on_list,
+            "failed": failed,
+            "skipped_without_recipe": no_recipe,
+            "message": format!(
+                "{} to {}: added {} meal plans to the shopping list, {} already on it",
+                params.from_date,
+                params.to_date,
+                added.len(),
+                already_on_list.len()
+            )
+        });
+        let content = vec![Content::text(
+            serde_json::to_string_pretty(&result).unwrap(),
+        )];
+        if failed.is_empty() {
+            Ok(CallToolResult::success(content))
+        } else {
+            Ok(CallToolResult::error(content))
+        }
     }
 
     #[tool(
@@ -5536,11 +6167,11 @@ impl ServerHandler for TandoorMcpServer {
                 get_shopping_list, search_foods, get_keywords, get_units, get_meal_plans, \
                 get_meal_types, get_cook_log, suggest_from_inventory, get_recipe_books, \
                 get_recipe_book_entries, get_supermarkets, get_unit_conversions, find_duplicate_foods, \
-                get_shopping_lists, get_shopping_list_recipes, get_supermarket_categories. \
+                get_shopping_lists, get_shopping_list_recipes, get_supermarket_categories, get_inventory. \
                 WRITE tools (modify data — confirm intent before calling): create_recipe, \
                 import_recipe_from_url, update_recipe, add_to_shopping_list, \
                 check_shopping_items, update_shopping_list_item, \
-                update_pantry, create_meal_plan, update_meal_plan, log_cooked_recipe, \
+                update_pantry, create_meal_plan, create_meal_type, update_meal_plan, log_cooked_recipe, \
                 create_recipe_book, update_recipe_book, add_to_recipe_book, \
                 add_meal_plan_to_shopping_list, add_recipe_to_shopping_list, \
                 create_shopping_list, update_shopping_list, update_shopping_list_recipe, \
@@ -6032,6 +6663,153 @@ mod tests {
         assert_eq!(resolve_unit_name("sleeve", &units), "sleeve");
     }
 
+    fn inventory_entry(
+        id: i32,
+        food_id: i32,
+        food: &str,
+        location: &str,
+        expires: Option<&str>,
+    ) -> crate::client::types::InventoryEntry {
+        serde_json::from_value(json!({
+            "id": id,
+            "inventory_location": {"id": 1, "name": location, "is_freezer": location == "Freezer",
+                "household": {"id": 1, "name": "Home"}},
+            "sub_location": if food == "garlic" { json!("Produce") } else { json!(null) },
+            "food": {"id": food_id, "name": food},
+            "unit": {"id": 9, "name": "pcs"},
+            "amount": 1.0,
+            "expires": expires,
+            "note": null
+        }))
+        .unwrap()
+    }
+
+    fn pantry_item(available: bool) -> UpdatePantryItem {
+        UpdatePantryItem {
+            food: "garlic".into(),
+            available,
+            supermarket_category: None,
+            location: None,
+            sub_location: None,
+            amount: None,
+            unit: None,
+            expires: None,
+        }
+    }
+
+    #[test]
+    fn inventory_location_defaults_to_pantry_and_matches_case_insensitively() {
+        assert_eq!(inventory_location_name(None), "Pantry");
+        assert_eq!(inventory_location_name(Some("  ")), "Pantry");
+        assert_eq!(inventory_location_name(Some(" Fridge ")), "Fridge");
+
+        let locations: Vec<crate::client::types::InventoryLocation> = serde_json::from_value(json!([
+            {"id": 1, "name": "Pantry", "is_freezer": false, "household": {"id": 1, "name": "Home"}},
+            {"id": 3, "name": "Freezer", "is_freezer": true, "household": {"id": 1, "name": "Home"}}
+        ]))
+        .unwrap();
+        assert_eq!(
+            find_inventory_location(&locations, "freezer").map(|l| l.id),
+            Some(3)
+        );
+        assert_eq!(
+            find_inventory_location(&locations, " PANTRY").map(|l| l.id),
+            Some(1)
+        );
+        assert!(find_inventory_location(&locations, "Fridge").is_none());
+    }
+
+    #[test]
+    fn plan_inventory_action_creates_only_when_missing() {
+        let entry = inventory_entry(5, 776, "garlic", "Pantry", None);
+        assert_eq!(
+            plan_inventory_action(&[], &pantry_item(true), None),
+            InventoryAction::Create
+        );
+        // Already in the pantry and nothing new given: no duplicate, no change
+        assert_eq!(
+            plan_inventory_action(&[&entry], &pantry_item(true), None),
+            InventoryAction::Unchanged
+        );
+        // Same values as stored: still unchanged
+        let mut same = pantry_item(true);
+        same.amount = Some(1.0);
+        same.sub_location = Some("Produce".into());
+        assert_eq!(
+            plan_inventory_action(&[&entry], &same, Some("PCS")),
+            InventoryAction::Unchanged
+        );
+    }
+
+    #[test]
+    fn plan_inventory_action_updates_only_given_fields() {
+        let entry = inventory_entry(5, 776, "garlic", "Pantry", None);
+        let mut item = pantry_item(true);
+        item.amount = Some(3.0);
+        item.expires = Some("2026-11-01".into());
+        item.location = Some("Fridge".into());
+        assert_eq!(
+            plan_inventory_action(&[&entry], &item, Some("head")),
+            InventoryAction::Update(
+                5,
+                json!({"amount": 3.0, "expires": "2026-11-01", "unit": {"name": "head"}})
+            )
+        );
+    }
+
+    #[test]
+    fn plan_inventory_action_removes_all_entries_when_unavailable() {
+        let a = inventory_entry(5, 776, "garlic", "Pantry", None);
+        let b = inventory_entry(6, 776, "garlic", "Fridge", None);
+        assert_eq!(
+            plan_inventory_action(&[&a, &b], &pantry_item(false), None),
+            InventoryAction::Remove(vec![5, 6])
+        );
+        assert_eq!(
+            plan_inventory_action(&[], &pantry_item(false), None),
+            InventoryAction::Unchanged
+        );
+    }
+
+    #[test]
+    fn expires_within_counts_expired_and_skips_undated() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 10, 14).unwrap();
+        assert!(expires_within(Some("2026-10-17"), today, 3));
+        assert!(expires_within(Some("2026-10-01"), today, 3));
+        assert!(!expires_within(Some("2026-10-18"), today, 3));
+        assert!(!expires_within(None, today, 3));
+        assert!(!expires_within(Some("soon"), today, 3));
+    }
+
+    #[test]
+    fn group_inventory_nests_location_then_sub_location() {
+        let entries = [
+            inventory_entry(1, 776, "garlic", "Pantry", None),
+            inventory_entry(2, 10, "rice", "Pantry", None),
+            inventory_entry(3, 11, "peas", "Freezer", Some("2027-01-01")),
+            inventory_entry(4, 12, "beans", "Pantry", None),
+        ];
+        let refs: Vec<_> = entries.iter().collect();
+        let grouped = group_inventory(&refs);
+        assert_eq!(grouped[0]["location"], "Freezer");
+        assert_eq!(grouped[0]["is_freezer"], true);
+        assert_eq!(
+            grouped[0]["sub_locations"][0]["items"][0]["expires"],
+            "2027-01-01"
+        );
+        let pantry = &grouped[1];
+        assert_eq!(pantry["location"], "Pantry");
+        assert_eq!(pantry["sub_locations"][0]["sub_location"], "");
+        let names: Vec<&str> = pantry["sub_locations"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["food"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["beans", "rice"]);
+        assert_eq!(pantry["sub_locations"][1]["sub_location"], "Produce");
+    }
+
     fn shopping_entries() -> Vec<crate::client::types::ShoppingListEntry> {
         let entry = |id: i32, food_id: i32, food: &str, checked: bool, list_recipe: Option<i32>| {
             json!({
@@ -6153,13 +6931,36 @@ mod tests {
 }
 
 #[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    #[test]
+    fn prepare_parsed_recipe_fills_null_orders() {
+        let mut recipe = json!({
+            "name": "Pancakes",
+            "steps": [
+                {"instruction": "Mix", "ingredients": [
+                    {"food": {"name": "flour"}, "order": null},
+                    {"food": {"name": "milk"}, "order": null}
+                ]},
+                {"instruction": "Fry", "ingredients": []}
+            ]
+        });
+        prepare_parsed_recipe(&mut recipe);
+        assert_eq!(recipe["steps"][0]["order"], 0);
+        assert_eq!(recipe["steps"][1]["order"], 1);
+        assert_eq!(recipe["steps"][0]["ingredients"][1]["order"], 1);
+    }
+}
+
+#[cfg(test)]
 mod annotation_tests {
     use super::*;
 
     #[test]
     fn every_tool_declares_annotations() {
         let tools = TandoorMcpServer::tool_router().list_all();
-        assert_eq!(tools.len(), 54, "unexpected tool count");
+        assert_eq!(tools.len(), 56, "unexpected tool count");
 
         for tool in &tools {
             let name = tool.name.as_ref();

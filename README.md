@@ -200,7 +200,7 @@ curl -X POST http://your-tandoor/api-token-auth/ \
 - `set_recipe_image` — Set a recipe's photo from a direct image URL (JPEG, PNG, WebP, or GIF); the server downloads and uploads it, replacing any existing photo
 - `remove_recipe_image` — Remove a recipe's photo
 - `delete_recipe` — Delete a recipe permanently
-- `import_recipe_from_url` — Import a recipe from an external URL
+- `import_recipe_from_url` — Import a recipe from an external URL and save it (steps, ingredients, keywords, source URL and photo); reports possible duplicates
 
 ### Recipe Books
 
@@ -226,7 +226,7 @@ Items are referred to by food name (e.g. `"lemons"`, plurals match) or entry ID;
 
 **Recipes on the list**
 - `add_recipe_to_shopping_list` — Add a recipe's ingredients, scaled to `servings` and linked to the recipe, skipping foods on hand
-- `add_meal_plan_to_shopping_list` — Add ingredients for meal plans in a date range, skipping foods on hand
+- `add_meal_plan_to_shopping_list` — Backfill: add meal plans in a date range that aren't on the list yet (e.g. made in the Tandoor app). Safe to repeat
 - `get_shopping_list_recipes` — Recipes/meal plans on the list with servings and their items
 - `update_shopping_list_recipe` — Change a recipe's servings; its items are rescaled
 - `remove_recipe_from_shopping_list` — Remove a recipe and the items it added (manually added items stay)
@@ -242,19 +242,21 @@ Items are referred to by food name (e.g. `"lemons"`, plurals match) or entry ID;
 ### Food & Inventory
 
 - `search_foods` — Search for foods/ingredients with fuzzy name matching
-- `update_pantry` — Mark foods on hand / not on hand (Tandoor tracks on-hand status, not quantities). Matches existing foods by exact name or plural (case-insensitive) and creates foods that don't exist yet when marked available (optional `supermarket_category`; disable with `create_missing: false`)
+- `update_pantry` — Mark foods on hand / not on hand and keep Tandoor's **Pantry** in sync. `available: true` sets the food's on-hand flag and adds it to the Pantry; optional `location` (default `"Pantry"`, created if new; a name containing "Freezer" is marked as a freezer), `sub_location`, `amount` (default 1), `unit` (default `"pcs"`) and `expires` (YYYY-MM-DD). A food already in the Pantry is updated (only the fields you pass), never duplicated. `available: false` clears the flag and removes its Pantry entries. Matches existing foods by exact name or plural (case-insensitive) and creates foods that don't exist yet when marked available (disable with `create_missing: false`). Optional `supermarket_category` is set on the food. On Tandoor versions without the Pantry/Inventory API only the on-hand flag changes
+- `get_inventory` — List what's in the Pantry, grouped by location and sub-location (food, amount, unit, expiry). Optional `location` and `expiring_within_days` filters
 - `find_duplicate_foods` — List foods that look like duplicates (same name apart from case, spacing, or a simple plural)
 - `merge_foods` — Merge one food into another by ID; recipes and shopping entries move to the target and the source food is **deleted**
-- `suggest_from_inventory` — Get recipe suggestions based on current inventory
+- `suggest_from_inventory` — Recipe suggestions from what's on hand (Pantry entries plus foods flagged on hand). `mode: "expiring"` only suggests recipes that use Pantry items expiring within `days_until_expiry` days (default 3)
 - `get_unit_conversions` — List unit conversions, optionally filtered by food ID
 
 ### Meal Planning
 
 - `get_meal_plans` — Get meal plans for a date range
-- `create_meal_plan` — Create a new meal plan
-- `update_meal_plan` — Update fields on an existing meal plan (recipe, title, servings, date, meal_type, note) without deleting and recreating it
-- `delete_meal_plan` — Delete a meal plan
+- `create_meal_plan` — Create a meal plan for a recipe or free-text title; optional `end_date` for multi-day plans. A recipe's ingredients go on the shopping list automatically, linked to the plan and skipping foods on hand (`add_to_shopping_list: false` to opt out)
+- `update_meal_plan` — Update fields on an existing meal plan (recipe, title, servings, date, end_date, meal_type, note) without deleting and recreating it. Its shopping list entries follow servings and recipe changes
+- `delete_meal_plan` — Delete a meal plan and its shopping list entries
 - `get_meal_types` — Get available meal types
+- `create_meal_type` — Create a meal type (e.g. Breakfast, Dinner) with an optional default time and color; a new Tandoor has none
 
 ### Metadata
 

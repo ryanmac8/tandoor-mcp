@@ -4,6 +4,32 @@ use crate::client::{auth::TandoorAuth, types::*};
 use anyhow::Result;
 use reqwest::Client;
 
+/// Turn a non-2xx response into an error that carries Tandoor's response body,
+/// so validation details (e.g. `{"from_date": ["This field is required."]}`)
+/// reach the MCP client instead of a bare "400 Bad Request".
+async fn error_for_status(response: reqwest::Response, context: &str) -> Result<reqwest::Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let body = response.text().await.unwrap_or_default();
+    let body = body.trim();
+    // Server errors come back as an HTML page, which is noise to an MCP client
+    if body.is_empty() || body.starts_with('<') {
+        anyhow::bail!("{context}: {status}");
+    }
+    const MAX_BODY: usize = 1000;
+    match body.char_indices().nth(MAX_BODY) {
+        Some((cut, _)) => anyhow::bail!("{context}: {status} - {}…", &body[..cut]),
+        None => anyhow::bail!("{context}: {status} - {body}"),
+    }
+}
+
+/// Tandoor applies its meal-plan date filter (default: a window around today) to
+/// the detail endpoint too, so plans outside it 404 on update and delete unless an
+/// explicit range is given.
+const MEAL_PLAN_ANY_DATE: &str = "from_date=1900-01-01&to_date=9999-12-31";
+
 /// # Tandoor HTTP Client
 ///
 /// A comprehensive HTTP client for interacting with the Tandoor recipe management API.
@@ -458,34 +484,65 @@ impl TandoorClient {
         Ok(())
     }
 
-    /// Add a recipe to the shopping list through Tandoor's recipe shopping endpoint, so
-    /// entries are linked to the recipe and scaled to `servings`. Only the given
-    /// ingredient IDs are added (must be non-empty: an empty list adds everything).
+    /// Add a recipe to the shopping list as one recipe group, scaled to `servings`
+    /// and linked to `meal_plan_id` if given. Builds the group and its entries directly
+    /// because Tandoor's `recipe/{id}/shopping/` endpoint returns 500 since 2.7.6.
     pub async fn add_recipe_to_shopping_list(
         &self,
-        recipe_id: i32,
-        servings: i32,
-        ingredient_ids: &[i32],
+        recipe: &Recipe,
+        servings: f64,
+        meal_plan_id: Option<i32>,
+        ingredients: &[&StepIngredient],
     ) -> Result<()> {
-        anyhow::ensure!(!ingredient_ids.is_empty(), "No ingredients to add");
-        let auth_header = self.get_auth_header()?;
-        let url = format!("{}/api/recipe/{}/shopping/", self.base_url, recipe_id);
+        anyhow::ensure!(!ingredients.is_empty(), "No ingredients to add");
+        let mut group = serde_json::json!({
+            "name": recipe.name,
+            "recipe": recipe.id,
+            "servings": servings
+        });
+        // Tandoor returns 500 for `"mealplan": null`, so only send it when set
+        if let Some(id) = meal_plan_id {
+            group["mealplan"] = id.into();
+        }
+        let group = self.api_create("shopping-list-recipe", group).await?;
+        let group_id = group["id"]
+            .as_i64()
+            .ok_or_else(|| anyhow::anyhow!("Tandoor returned no shopping list recipe ID"))?;
 
-        let response = self
-            .client
-            .put(&url)
-            .header("Authorization", auth_header)
-            .json(&serde_json::json!({"servings": servings, "ingredients": ingredient_ids}))
-            .send()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to connect to Tandoor API: {e}"))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let error_body = response.text().await.unwrap_or_default();
-            anyhow::bail!("Failed to add recipe to shopping list: {status} - {error_body}");
+        let scale = servings / recipe.servings.unwrap_or(1).max(1) as f64;
+        for ing in ingredients {
+            let Some(food) = &ing.food else { continue };
+            let entry = serde_json::json!({
+                "list_recipe": group_id,
+                "ingredient": ing.id,
+                "food": food.id,
+                "unit": ing.unit.as_ref().map(|u| serde_json::json!({"name": u.name})),
+                "amount": ing.amount * scale
+            });
+            if let Err(e) = self.api_create("shopping-list-entry", entry).await {
+                // Don't leave a half-filled group behind
+                let _ = self.api_delete("shopping-list-recipe", group_id).await;
+                return Err(e);
+            }
         }
         Ok(())
+    }
+
+    /// Add a meal plan's recipe to the shopping list, linked to the plan, skipping
+    /// pantry items.
+    pub async fn add_meal_plan_to_shopping(
+        &self,
+        recipe_id: i32,
+        meal_plan_id: i32,
+        servings: f64,
+    ) -> Result<()> {
+        let recipe = self.get_recipe(recipe_id).await?;
+        let (ingredients, _) = shopping_ingredients(&recipe, false);
+        if ingredients.is_empty() {
+            return Ok(());
+        }
+        self.add_recipe_to_shopping_list(&recipe, servings, Some(meal_plan_id), &ingredients)
+            .await
     }
 
     pub async fn update_food_availability(&self, food_id: i32, available: bool) -> Result<Food> {
@@ -503,9 +560,7 @@ impl TandoorClient {
             .send()
             .await?;
 
-        if !response.status().is_success() {
-            anyhow::bail!("Failed to update food availability: {}", response.status());
-        }
+        let response = error_for_status(response, "Failed to update food availability").await?;
 
         let food = response.json().await?;
         Ok(food)
@@ -595,9 +650,7 @@ impl TandoorClient {
             .send()
             .await?;
 
-        if !response.status().is_success() {
-            anyhow::bail!("Failed to add to shopping list: {}", response.status());
-        }
+        let response = error_for_status(response, "Failed to add to shopping list").await?;
 
         let entry = response.json().await?;
         Ok(entry)
@@ -807,6 +860,57 @@ impl TandoorClient {
         Ok(serde_json::from_str(&text)?)
     }
 
+    // Inventory (the Pantry page). Older Tandoor versions don't have these endpoints
+    // and only track the per-food `food_onhand` flag.
+
+    /// Whether this Tandoor instance has the Inventory API. A 404 means it predates it.
+    pub async fn inventory_supported(&self) -> Result<bool> {
+        let auth_header = self.get_auth_header()?;
+        let url = format!("{}/api/inventory-location/?page_size=1", self.base_url);
+        let response = self
+            .client
+            .get(&url)
+            .header("Authorization", auth_header)
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to connect to Tandoor API: {e}"))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if !status.is_success() {
+            let error_body = response.text().await.unwrap_or_default();
+            anyhow::bail!("Failed to check inventory support: {status} - {error_body}");
+        }
+        Ok(true)
+    }
+
+    pub async fn list_inventory_locations(&self) -> Result<Vec<InventoryLocation>> {
+        self.api_list_all("inventory-location")
+            .await?
+            .into_iter()
+            .map(|v| Ok(serde_json::from_value(v)?))
+            .collect()
+    }
+
+    pub async fn list_inventory_entries(&self) -> Result<Vec<InventoryEntry>> {
+        self.api_list_all("inventory-entry")
+            .await?
+            .into_iter()
+            .map(|v| Ok(serde_json::from_value(v)?))
+            .collect()
+    }
+
+    /// Every unit in the space, following pagination.
+    pub async fn list_all_units(&self) -> Result<Vec<Unit>> {
+        Ok(self
+            .api_list_all("unit")
+            .await?
+            .into_iter()
+            .filter_map(|v| serde_json::from_value(v).ok())
+            .collect())
+    }
+
     /// Every shopping list entry, following pagination.
     pub async fn get_all_shopping_entries(&self) -> Result<Vec<ShoppingListEntry>> {
         let auth_header = self.get_auth_header()?;
@@ -875,56 +979,17 @@ impl TandoorClient {
         Ok(entry)
     }
 
+    /// Adds several entries one at a time. (Tandoor's `shopping-list-entry/bulk/`
+    /// endpoint only bulk-updates existing entries; it can't create them.)
     pub async fn add_bulk_to_shopping_list(
         &self,
         entries: Vec<CreateShoppingListEntryRequest>,
     ) -> Result<Vec<ShoppingListEntry>> {
-        let auth_header = self.get_auth_header()?;
-        let url = format!("{}/api/shopping-list-entry/bulk/", self.base_url);
-        let entry_count = entries.len();
-        tracing::debug!("Adding {} items to shopping list in bulk", entry_count);
-        tracing::trace!("Bulk shopping list items: {:?}", entries);
-
-        let request = BulkShoppingListRequest { entries };
-
-        let response = self
-            .client
-            .post(&url)
-            .header("Authorization", auth_header)
-            .json(&request)
-            .send()
-            .await
-            .map_err(|e| {
-                tracing::error!("Network error adding bulk items to shopping list: {}", e);
-                anyhow::anyhow!("Failed to connect to Tandoor API: {e}")
-            })?;
-
-        let status = response.status();
-        tracing::trace!("Bulk add response status: {}", status);
-
-        if !status.is_success() {
-            let error_body = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unable to read error response".to_string());
-            tracing::error!(
-                "Failed to add bulk items with status {}: {}",
-                status,
-                error_body
-            );
-            anyhow::bail!("Failed to add bulk to shopping list: {status} - {error_body}");
+        let mut added = Vec::with_capacity(entries.len());
+        for entry in entries {
+            added.push(self.add_to_shopping_list(entry).await?);
         }
-
-        let entries: Vec<ShoppingListEntry> = response.json().await.map_err(|e| {
-            tracing::error!("Failed to parse bulk add response: {}", e);
-            anyhow::anyhow!("Invalid response format: {e}")
-        })?;
-
-        tracing::info!(
-            "Successfully added {} items to shopping list",
-            entries.len()
-        );
-        Ok(entries)
+        Ok(added)
     }
 
     pub async fn update_shopping_list_entry(
@@ -943,12 +1008,7 @@ impl TandoorClient {
             .send()
             .await?;
 
-        if !response.status().is_success() {
-            anyhow::bail!(
-                "Failed to update shopping list entry: {}",
-                response.status()
-            );
-        }
+        let response = error_for_status(response, "Failed to update shopping list entry").await?;
 
         let entry = response.json().await?;
         Ok(entry)
@@ -965,12 +1025,7 @@ impl TandoorClient {
             .send()
             .await?;
 
-        if !response.status().is_success() {
-            anyhow::bail!(
-                "Failed to delete shopping list entry: {}",
-                response.status()
-            );
-        }
+        error_for_status(response, "Failed to delete shopping list entry").await?;
 
         Ok(())
     }
@@ -1047,12 +1102,28 @@ impl TandoorClient {
             .send()
             .await?;
 
-        if !response.status().is_success() {
-            anyhow::bail!("Failed to create meal plan: {}", response.status());
-        }
+        let response = error_for_status(response, "Failed to create meal plan").await?;
 
         let meal_plan = response.json().await?;
         Ok(meal_plan)
+    }
+
+    pub async fn get_meal_plan(&self, plan_id: i32) -> Result<MealPlan> {
+        let auth_header = self.get_auth_header()?;
+        let url = format!(
+            "{}/api/meal-plan/{}/?{MEAL_PLAN_ANY_DATE}",
+            self.base_url, plan_id
+        );
+
+        let response = self
+            .client
+            .get(&url)
+            .header("Authorization", auth_header)
+            .send()
+            .await?;
+
+        let response = error_for_status(response, "Failed to get meal plan").await?;
+        Ok(response.json().await?)
     }
 
     pub async fn update_meal_plan(
@@ -1061,7 +1132,10 @@ impl TandoorClient {
         body: serde_json::Value,
     ) -> Result<MealPlan> {
         let auth_header = self.get_auth_header()?;
-        let url = format!("{}/api/meal-plan/{}/", self.base_url, plan_id);
+        let url = format!(
+            "{}/api/meal-plan/{}/?{MEAL_PLAN_ANY_DATE}",
+            self.base_url, plan_id
+        );
 
         let response = self
             .client
@@ -1083,7 +1157,10 @@ impl TandoorClient {
 
     pub async fn delete_meal_plan(&self, plan_id: i32) -> Result<()> {
         let auth_header = self.get_auth_header()?;
-        let url = format!("{}/api/meal-plan/{}/", self.base_url, plan_id);
+        let url = format!(
+            "{}/api/meal-plan/{}/?{MEAL_PLAN_ANY_DATE}",
+            self.base_url, plan_id
+        );
 
         let response = self
             .client
@@ -1092,9 +1169,7 @@ impl TandoorClient {
             .send()
             .await?;
 
-        if !response.status().is_success() {
-            anyhow::bail!("Failed to delete meal plan: {}", response.status());
-        }
+        error_for_status(response, "Failed to delete meal plan").await?;
 
         Ok(())
     }
@@ -1111,9 +1186,7 @@ impl TandoorClient {
             .send()
             .await?;
 
-        if !response.status().is_success() {
-            anyhow::bail!("Failed to get meal types: {}", response.status());
-        }
+        let response = error_for_status(response, "Failed to get meal types").await?;
 
         let meal_types = response.json().await?;
         Ok(meal_types)
@@ -1197,9 +1270,7 @@ impl TandoorClient {
             .send()
             .await?;
 
-        if !response.status().is_success() {
-            anyhow::bail!("Failed to log cooked recipe: {}", response.status());
-        }
+        let response = error_for_status(response, "Failed to log cooked recipe").await?;
 
         let cook_log = response.json().await?;
         Ok(cook_log)
@@ -1415,9 +1486,7 @@ impl TandoorClient {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to connect to Tandoor API: {e}"))?;
 
-        if !response.status().is_success() {
-            anyhow::bail!("Failed to delete recipe {}: {}", id, response.status());
-        }
+        error_for_status(response, &format!("Failed to delete recipe {id}")).await?;
         Ok(())
     }
 
@@ -1439,9 +1508,7 @@ impl TandoorClient {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to connect to Tandoor API: {e}"))?;
 
-        if !response.status().is_success() {
-            anyhow::bail!("Failed to get recipe books: {}", response.status());
-        }
+        let response = error_for_status(response, "Failed to get recipe books").await?;
         let books = response.json().await?;
         Ok(books)
     }
@@ -1502,9 +1569,7 @@ impl TandoorClient {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to connect to Tandoor API: {e}"))?;
 
-        if !response.status().is_success() {
-            anyhow::bail!("Failed to delete recipe book {}: {}", id, response.status());
-        }
+        error_for_status(response, &format!("Failed to delete recipe book {id}")).await?;
         Ok(())
     }
 
@@ -1526,9 +1591,7 @@ impl TandoorClient {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to connect to Tandoor API: {e}"))?;
 
-        if !response.status().is_success() {
-            anyhow::bail!("Failed to get recipe book entries: {}", response.status());
-        }
+        let response = error_for_status(response, "Failed to get recipe book entries").await?;
         let entries = response.json().await?;
         Ok(entries)
     }
@@ -1570,13 +1633,11 @@ impl TandoorClient {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to connect to Tandoor API: {e}"))?;
 
-        if !response.status().is_success() {
-            anyhow::bail!(
-                "Failed to remove recipe book entry {}: {}",
-                entry_id,
-                response.status()
-            );
-        }
+        error_for_status(
+            response,
+            &format!("Failed to remove recipe book entry {entry_id}"),
+        )
+        .await?;
         Ok(())
     }
 
@@ -1592,9 +1653,7 @@ impl TandoorClient {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to connect to Tandoor API: {e}"))?;
 
-        if !response.status().is_success() {
-            anyhow::bail!("Failed to get supermarkets: {}", response.status());
-        }
+        let response = error_for_status(response, "Failed to get supermarkets").await?;
         let supermarkets = response.json().await?;
         Ok(supermarkets)
     }
@@ -1617,9 +1676,7 @@ impl TandoorClient {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to connect to Tandoor API: {e}"))?;
 
-        if !response.status().is_success() {
-            anyhow::bail!("Failed to get unit conversions: {}", response.status());
-        }
+        let response = error_for_status(response, "Failed to get unit conversions").await?;
         let conversions = response.json().await?;
         Ok(conversions)
     }
@@ -1634,4 +1691,30 @@ pub fn image_extension(bytes: &[u8]) -> Option<&'static str> {
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("webp"),
         _ => None,
     }
+}
+
+/// The ingredients of `recipe` that belong on a shopping list, in recipe order, and
+/// the names of foods skipped as on hand (unless `include_on_hand`).
+pub fn shopping_ingredients(
+    recipe: &Recipe,
+    include_on_hand: bool,
+) -> (Vec<&StepIngredient>, Vec<String>) {
+    let mut steps: Vec<_> = recipe.steps.iter().collect();
+    steps.sort_by_key(|s| (s.order, s.id));
+    let mut ingredients = Vec::new();
+    let mut skipped_on_hand: Vec<String> = Vec::new();
+    for ing in steps.into_iter().flat_map(|s| &s.ingredients) {
+        let Some(food) = &ing.food else { continue };
+        if ing.is_header || food.ignore_shopping {
+            continue;
+        }
+        if food.food_onhand && !include_on_hand {
+            if !skipped_on_hand.contains(&food.name) {
+                skipped_on_hand.push(food.name.clone());
+            }
+            continue;
+        }
+        ingredients.push(ing);
+    }
+    (ingredients, skipped_on_hand)
 }

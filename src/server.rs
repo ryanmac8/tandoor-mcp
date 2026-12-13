@@ -3975,7 +3975,7 @@ impl TandoorMcpServer {
     }
 
     #[tool(
-        description = "List what is on hand in Tandoor's inventory with quantities (food, amount, unit, location, expiry), e.g. \"how much chicken do I have?\". Optional filters: food (name contains) and location (Freezer / Fridge / Pantry).",
+        description = "List what is on hand: `items` are Tandoor inventory entries with quantities (food, amount, unit, location, expiry), e.g. \"how much chicken do I have?\"; `on_hand_without_quantity` are foods ticked on hand with no quantity recorded (left out when filtering by location). Optional filters: food (name contains) and location (Freezer / Fridge / Pantry). To give one of those a quantity, use update_pantry with an amount.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_inventory(
@@ -4025,7 +4025,41 @@ impl TandoorMcpServer {
             )
         };
         items.sort_by_key(key);
-        let result = json!({"count": items.len(), "items": items});
+
+        // Foods ticked "on hand" with no quantity recorded: Tandoor's inventory doesn't
+        // list them, so add them here (they have no location, so not when filtering by one)
+        let mut on_hand_only: Vec<String> = Vec::new();
+        if params
+            .location
+            .as_deref()
+            .is_none_or(|l| l.trim().is_empty())
+        {
+            let stocked: std::collections::HashSet<i64> = entries
+                .iter()
+                .filter_map(|e| e["food"]["id"].as_i64())
+                .collect();
+            match client.list_all_foods().await {
+                Ok(foods) => {
+                    on_hand_only = foods
+                        .into_iter()
+                        .filter(|f| f.food_onhand && !stocked.contains(&(f.id as i64)))
+                        .map(|f| f.name)
+                        .filter(|name| {
+                            needle
+                                .as_deref()
+                                .is_none_or(|n| name.to_lowercase().contains(n))
+                        })
+                        .collect();
+                    on_hand_only.sort_by_key(|n| n.to_lowercase());
+                }
+                Err(e) => return fail(format!("Failed to list foods: {e}")),
+            }
+        }
+        let result = json!({
+            "count": items.len(),
+            "items": items,
+            "on_hand_without_quantity": on_hand_only,
+        });
         Ok(CallToolResult::success(vec![Content::text(
             serde_json::to_string_pretty(&result).unwrap(),
         )]))

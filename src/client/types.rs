@@ -290,6 +290,8 @@ pub struct Food {
     pub food_onhand: bool,
     #[serde(default)]
     pub substitute_onhand: bool,
+    #[serde(default)]
+    pub ignore_shopping: bool,
     pub supermarket_category: Option<serde_json::Value>,
     pub inherit_fields: Vec<InheritField>,
     pub properties: Vec<FoodProperty>,
@@ -416,7 +418,7 @@ pub struct MealPlan {
     #[serde(default)]
     pub created_by: serde_json::Value,
     #[serde(default)]
-    pub shopping: Option<bool>,
+    pub shopping: bool,
 }
 
 impl MealPlan {
@@ -455,12 +457,44 @@ pub struct MealType {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CookLog {
     pub id: i32,
-    pub recipe: Recipe,
-    pub servings: i32,
+    /// Recipe ID (current Tandoor) or a nested recipe object (older versions)
+    pub recipe: serde_json::Value,
+    /// Decimal in current Tandoor (e.g. `4.0`)
+    #[serde(default)]
+    pub servings: Option<f64>,
+    #[serde(default)]
     pub rating: Option<i32>,
+    #[serde(default)]
     pub comment: Option<String>,
-    pub created: DateTime<Utc>,
+    /// Local datetime, e.g. `2026-10-14T15:26:00.776588-04:00`
+    #[serde(alias = "created")]
+    pub created_at: String,
+    #[serde(default)]
     pub created_by: serde_json::Value,
+}
+
+impl CookLog {
+    pub fn recipe_id(&self) -> Option<i32> {
+        match &self.recipe {
+            serde_json::Value::Number(n) => n.as_i64().map(|id| id as i32),
+            other => other.get("id")?.as_i64().map(|id| id as i32),
+        }
+    }
+
+    /// Recipe name when Tandoor nests the recipe; current versions only send the ID.
+    pub fn recipe_name(&self) -> Option<&str> {
+        self.recipe.get("name")?.as_str()
+    }
+
+    /// Date cooked as `YYYY-MM-DD`, in the Tandoor server's timezone.
+    pub fn date(&self) -> &str {
+        local_date(&self.created_at)
+    }
+}
+
+/// The `YYYY-MM-DD` prefix of a local ISO-8601 datetime (no timezone conversion).
+fn local_date(datetime: &str) -> &str {
+    datetime.get(..10).unwrap_or(datetime)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -557,18 +591,19 @@ pub struct CreateShoppingListEntryRequest {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CreateMealPlanRequest {
-    // Tandoor rejects null for these, so unset ones are left out
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recipe: Option<i32>,
+    /// Tandoor rejects `null` here, so unset fields are omitted
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    pub servings: i32,
-    /// Sent as Tandoor 2.x's `from_date`; a bare date gets the meal type's default time
-    #[serde(rename = "from_date")]
-    pub date: chrono::NaiveDate,
+    pub servings: f64,
+    pub from_date: chrono::NaiveDate,
+    pub to_date: chrono::NaiveDate,
     pub meal_type: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Have Tandoor add the recipe's ingredients to the shopping list, linked to this plan
+    pub addshopping: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -603,11 +638,6 @@ pub struct UpdateShoppingListEntryRequest {
     pub checked: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub amount: Option<f64>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct BulkShoppingListRequest {
-    pub entries: Vec<CreateShoppingListEntryRequest>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -667,4 +697,55 @@ impl StepIngredient {
     pub fn food_name(&self) -> &str {
         self.food.as_ref().map(|f| f.name.as_str()).unwrap_or("")
     }
+}
+
+/// A place food is stored (Pantry, Fridge, Freezer, ...), owned by a household.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InventoryLocation {
+    pub id: i32,
+    pub name: String,
+    pub is_freezer: bool,
+    pub household: Option<NamedRef>,
+}
+
+/// One item on the Pantry page: a food in a location, with amount and optional expiry.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InventoryEntry {
+    pub id: i32,
+    pub inventory_location: Option<InventoryLocation>,
+    pub sub_location: Option<String>,
+    pub food: Option<NamedRef>,
+    pub unit: Option<NamedRef>,
+    #[serde(deserialize_with = "deserialize_decimal")]
+    pub amount: f64,
+    /// YYYY-MM-DD, or None when the entry doesn't expire
+    pub expires: Option<String>,
+    pub note: Option<String>,
+}
+
+impl InventoryEntry {
+    pub fn food_id(&self) -> Option<i32> {
+        self.food.as_ref().map(|f| f.id)
+    }
+
+    pub fn location_name(&self) -> &str {
+        self.inventory_location
+            .as_ref()
+            .map(|l| l.name.as_str())
+            .unwrap_or("")
+    }
+}
+
+/// Tandoor decimals arrive as numbers or, depending on settings, as strings ("1.00").
+fn deserialize_decimal<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Number(n) => n.as_f64().unwrap_or(0.0),
+        serde_json::Value::String(s) => s.trim().parse().unwrap_or(0.0),
+        _ => 0.0,
+    })
 }

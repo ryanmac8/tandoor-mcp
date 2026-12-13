@@ -109,3 +109,73 @@ async fn test_update_shopping_list_entry() {
         println!("No shopping list entries to update, skipping test");
     }
 }
+
+#[tokio::test]
+#[serial]
+async fn test_add_recipe_to_shopping_list() {
+    use mcp_tandoor::client::types::{
+        CreateFoodRequest, CreateRecipeRequest, CreateStepIngredientRequest, CreateStepRequest,
+        CreateUnitRequest,
+    };
+
+    common::init_test_logging();
+    DockerEnvironment::ensure_running().expect("Docker environment not running");
+    let env = TestEnvironment::new()
+        .await
+        .expect("Failed to create test environment");
+
+    let created = env
+        .client
+        .create_recipe(CreateRecipeRequest {
+            name: format!("MCP recipe shopping {}", chrono::Utc::now().timestamp()),
+            description: None,
+            servings: Some(2),
+            working_time: 0,
+            waiting_time: 0,
+            keywords: vec![],
+            steps: vec![CreateStepRequest {
+                name: None,
+                instruction: "Cook".to_string(),
+                ingredients: vec![CreateStepIngredientRequest {
+                    food: Some(CreateFoodRequest {
+                        name: "mcp test lentils".to_string(),
+                    }),
+                    unit: Some(CreateUnitRequest {
+                        name: "g".to_string(),
+                    }),
+                    amount: "100".to_string(),
+                    note: None,
+                    order: 0,
+                    is_header: false,
+                    no_amount: false,
+                }],
+                time: None,
+                order: 0,
+            }],
+        })
+        .await
+        .expect("create recipe");
+    let recipe = env.client.get_recipe(created.id).await.expect("get recipe");
+    let (ingredients, _) = mcp_tandoor::client::client::shopping_ingredients(&recipe, true);
+
+    env.client
+        .add_recipe_to_shopping_list(&recipe, 4.0, None, &ingredients)
+        .await
+        .expect("add recipe to shopping list");
+
+    // One entry, linked to the recipe and scaled from 2 to 4 servings
+    let entries: Vec<_> = env
+        .client
+        .api_list_all("shopping-list-entry")
+        .await
+        .expect("list entries")
+        .into_iter()
+        .filter(|e| e["list_recipe_data"]["recipe"].as_i64() == Some(recipe.id as i64))
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0]["ingredient"].as_i64(),
+        Some(ingredients[0].id as i64)
+    );
+    assert_eq!(entries[0]["amount"].as_f64(), Some(200.0));
+}

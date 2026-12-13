@@ -200,7 +200,7 @@ curl -X POST http://your-tandoor/api-token-auth/ \
 - `set_recipe_image` — Set a recipe's photo from a direct image URL (JPEG, PNG, WebP, or GIF); the server downloads and uploads it, replacing any existing photo
 - `remove_recipe_image` — Remove a recipe's photo
 - `delete_recipe` — Delete a recipe permanently
-- `import_recipe_from_url` — Import a recipe from an external URL
+- `import_recipe_from_url` — Import a recipe from an external URL and save it (steps, ingredients, keywords, source URL and photo); reports possible duplicates
 
 ### Recipe Books
 
@@ -226,7 +226,7 @@ Items are referred to by food name (e.g. `"lemons"`, plurals match) or entry ID;
 
 **Recipes on the list**
 - `add_recipe_to_shopping_list` — Add a recipe's ingredients, scaled to `servings` and linked to the recipe, skipping foods on hand
-- `add_meal_plan_to_shopping_list` — Add ingredients for meal plans in a date range, skipping foods on hand
+- `add_meal_plan_to_shopping_list` — Put meal plans in a date range on the list, linked to each plan and skipping foods on hand; plans already on the list are left alone, so it's safe to repeat
 - `get_shopping_list_recipes` — Recipes/meal plans on the list with servings and their items
 - `update_shopping_list_recipe` — Change a recipe's servings; its items are rescaled
 - `remove_recipe_from_shopping_list` — Remove a recipe and the items it added (manually added items stay)
@@ -243,20 +243,21 @@ Items are referred to by food name (e.g. `"lemons"`, plurals match) or entry ID;
 
 - `search_foods` — Search for foods/ingredients with fuzzy name matching. `limit` requests a page size (Tandoor may cap it at 200); use 1-based `page` and `has_next` to retrieve more results, keeping `query` and `limit` unchanged between pages.
 - `update_food_plural` — Set a food's plural name by ID from `search_foods`; use an empty string to clear it. Other food fields and pantry status are unchanged.
-- `update_pantry` — Record what's on hand, with quantities: `"7 lb chicken breast"` (or `"7lb …"`, or `food` + `amount`/`unit`) goes into Tandoor's inventory (Tandoor 2.6+, locations like Freezer / Fridge / Pantry via `location`) and marks the food on hand. The amount sets the quantity; `add: true` adds to it. Optional `expires` (YYYY-MM-DD) and `note`. Without an amount only the on-hand flag changes. `available: false` (or amount 0) zeroes the quantity (only at `location` if given) and unmarks the food once nothing is left. Matches foods by exact name or plural and creates missing ones (optional `supermarket_category`; disable with `create_missing: false`)
-- `get_inventory` — List inventory quantities (food, amount, unit, location, expiry) plus foods ticked on hand with no quantity (`on_hand_without_quantity`), optionally filtered by `food` (name contains) and `location`
+- `update_pantry` — Record what's on hand, with quantities: `"7 lb chicken breast"` (or `"7lb …"`, or `food` + `amount`/`unit`) goes into Tandoor's inventory (Tandoor 2.6+, locations like Freezer / Fridge / Pantry via `location`) and marks the food on hand. The amount sets the quantity; `add: true` adds to it. Optional `expires` (YYYY-MM-DD) and `note`; `supermarket_category` is set on new and existing foods. Without an amount only the on-hand flag changes. `available: false` (or amount 0) zeroes the quantity (only at `location` if given) and unmarks the food once nothing is left. Matches foods by exact name or plural and creates missing ones (disable with `create_missing: false`)
+- `get_inventory` — List inventory quantities (food, amount, unit, location, expiry) plus foods ticked on hand with no quantity (`on_hand_without_quantity`), optionally filtered by `food` (name contains), `location` and `expiring_within_days`
 - `find_duplicate_foods` — List foods that look like duplicates (same name apart from case, spacing, or a simple plural)
 - `merge_foods` — Merge one food into another by ID; recipes and shopping entries move to the target and the source food is **deleted**
-- `suggest_from_inventory` — Get recipe suggestions based on current inventory
+- `suggest_from_inventory` — Recipe suggestions from what's on hand (inventory entries plus foods flagged on hand). `mode: "expiring"` only suggests recipes that use inventory items expiring within `days_until_expiry` days (default 3)
 - `get_unit_conversions` — List unit conversions, optionally filtered by food ID
 
 ### Meal Planning
 
 - `get_meal_plans` — Get meal plans for a date range
-- `create_meal_plan` — Create a new meal plan
-- `update_meal_plan` — Update fields on an existing meal plan (recipe, title, servings, date, meal_type, note) without deleting and recreating it
-- `delete_meal_plan` — Delete a meal plan
+- `create_meal_plan` — Create a meal plan for a recipe or free-text title; optional `end_date` for multi-day plans. `add_to_shopping_list` puts the recipe's ingredients on the list, linked to the plan (defaults to the Tandoor setting "add meal plans to the shopping list automatically")
+- `update_meal_plan` — Update fields on an existing meal plan (recipe, title, servings, date, end_date, meal_type, note) without deleting and recreating it. Its shopping list entries follow servings and recipe changes
+- `delete_meal_plan` — Delete a meal plan and its shopping list entries
 - `get_meal_types` — Get available meal types
+- `create_meal_type` — Create a meal type (e.g. Breakfast, Dinner) with an optional default time and color; a new Tandoor has none
 
 ### Metadata
 

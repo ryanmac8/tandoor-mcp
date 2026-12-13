@@ -121,25 +121,20 @@ jobs:
           done
           docker exec tandoor $PYTHON /opt/recipes/manage.py createsuperuser \
             --username admin --email admin@test.local --noinput || true
-          docker exec tandoor $PYTHON /opt/recipes/manage.py shell -c "
-          from django.contrib.auth import get_user_model
-          User = get_user_model()
-          u, _ = User.objects.get_or_create(username='testuser')
-          u.set_password('testpass123')
-          u.is_superuser = True
-          u.is_staff = True
-          u.save()
-          "
-          TOKEN=$(curl -sf -X POST http://localhost:8080/api-token-auth/ \
-            -H "Content-Type: application/json" \
-            -d '{"username":"testuser","password":"testpass123"}' | jq -r '.token')
+          # Space + token via Django: /api-token-auth/ now redirects to the login page,
+          # and a user without a space gets 403 everywhere
+          docker cp scripts/ci_tandoor_setup.py tandoor:/tmp/ci_tandoor_setup.py
+          TOKEN=$(docker exec tandoor $PYTHON /opt/recipes/manage.py shell \
+            -c "exec(open('/tmp/ci_tandoor_setup.py').read())" | grep '^tda_' | tail -1)
+          if [ -z "$TOKEN" ]; then echo "Failed to create a Tandoor API token"; exit 1; fi
+          echo "::add-mask::$TOKEN"
           echo "TANDOOR_AUTH_TOKEN=$TOKEN" >> $GITHUB_ENV
 
       - name: Run integration tests
         env:
           TANDOOR_BASE_URL: http://localhost:8080
         run: |
-          cargo test -- --test-threads=1 --skip test_types 2>&1 | tee test-output.txt
+          cargo test --no-fail-fast -- --test-threads=1 --skip test_types 2>&1 | tee test-output.txt
           # Integration tests can be flaky due to rate limits; warn but don't fail CI
           exit 0
 

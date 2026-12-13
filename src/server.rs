@@ -1150,10 +1150,37 @@ pub struct SearchFoodsParams {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct UpdatePantryItem {
-    /// Food name. Matched against existing foods by exact name or plural (case-insensitive).
+    /// Food name, or plain words with a quantity such as "7 lb chicken breast", "7lb chicken
+    /// breast" or "2 cans of tomatoes" (amount and unit are then read from the text). Matched
+    /// against existing foods by exact name or plural (case-insensitive).
     pub food: String,
-    /// Whether the food is on hand
-    pub available: bool,
+    /// Whether the food is on hand (default true). false removes it: its inventory
+    /// quantity is set to 0 (only at `location` if one is given) and it is unmarked.
+    #[serde(default)]
+    pub available: Option<bool>,
+    /// How much is on hand, e.g. 7. Overrides an amount written in `food`. Without an
+    /// amount only the on-hand flag is set and no inventory quantity is recorded. 0 removes it.
+    #[serde(default)]
+    pub amount: Option<f64>,
+    /// Unit of `amount`, e.g. "lb", "oz", "can", "package". Spellings like "lbs" or
+    /// "pounds" reuse the existing Tandoor unit. Default: the unit of the food's existing
+    /// inventory entry, otherwise "each".
+    #[serde(default)]
+    pub unit: Option<String>,
+    /// Inventory location: "Freezer", "Fridge" or "Pantry" (or any location defined in
+    /// Tandoor). Default: where the food is already stored, otherwise "Pantry".
+    #[serde(default)]
+    pub location: Option<String>,
+    /// true adds `amount` to what is already there ("bought 2 more lb"); false (default)
+    /// sets the quantity to exactly `amount` ("I have 7 lb").
+    #[serde(default)]
+    pub add: Option<bool>,
+    /// Expiry date, YYYY-MM-DD
+    #[serde(default)]
+    pub expires: Option<String>,
+    /// Free-text note on the inventory entry
+    #[serde(default)]
+    pub note: Option<String>,
     /// Supermarket category to assign if the food has to be created (e.g. "Produce")
     #[serde(default)]
     pub supermarket_category: Option<String>,
@@ -1165,6 +1192,75 @@ pub struct UpdatePantryParams {
     /// Create foods that don't exist yet when marking them available (default true)
     #[serde(default)]
     pub create_missing: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct GetInventoryParams {
+    /// Only foods whose name contains this text (case-insensitive)
+    #[serde(default)]
+    pub food: Option<String>,
+    /// Only this location, e.g. "Freezer", "Fridge" or "Pantry"
+    #[serde(default)]
+    pub location: Option<String>,
+}
+
+/// Where an inventory entry should go: the requested location (by name, case-insensitive),
+/// else where this food is already stored (preferring an entry in the same unit), else
+/// "Pantry", else the first location.
+fn choose_inventory_location(
+    requested: Option<&str>,
+    locations: &[serde_json::Value],
+    food_entries: &[serde_json::Value],
+    unit_id: Option<i64>,
+) -> Result<serde_json::Value, String> {
+    let by_id = |id: i64| locations.iter().find(|l| l["id"].as_i64() == Some(id));
+    let by_name = |name: &str| {
+        locations.iter().find(|l| {
+            l["name"]
+                .as_str()
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case(name.trim()))
+        })
+    };
+    if let Some(name) = requested.filter(|n| !n.trim().is_empty()) {
+        return by_name(name).cloned().ok_or_else(|| {
+            let names: Vec<&str> = locations
+                .iter()
+                .filter_map(|l| l["name"].as_str())
+                .collect();
+            format!("Unknown location '{name}'. Locations: {names:?}")
+        });
+    }
+    let stocked = |e: &&serde_json::Value| e["amount"].as_f64().unwrap_or(0.0) > 0.0;
+    let same_unit =
+        |e: &&serde_json::Value| unit_id.is_some() && e["unit"]["id"].as_i64() == unit_id;
+    let existing = food_entries
+        .iter()
+        .filter(stocked)
+        .find(same_unit)
+        .or_else(|| food_entries.iter().find(stocked))
+        .or_else(|| food_entries.iter().find(same_unit))
+        .or_else(|| food_entries.first());
+    existing
+        .and_then(|e| e["inventory_location"]["id"].as_i64())
+        .and_then(by_id)
+        .or_else(|| by_name("Pantry"))
+        .or_else(|| locations.first())
+        .cloned()
+        .ok_or_else(|| "No inventory locations exist in Tandoor".to_string())
+}
+
+/// Compact view of an inventory entry for tool output.
+fn inventory_entry_summary(e: &serde_json::Value) -> serde_json::Value {
+    json!({
+        "entry_id": e["id"],
+        "food_id": e["food"]["id"],
+        "food": e["food"]["name"],
+        "amount": e["amount"],
+        "unit": e["unit"]["name"],
+        "location": e["inventory_location"]["name"],
+        "expires": e["expires"],
+        "note": e["note"],
+    })
 }
 
 /// Case-insensitive name match that also treats simple "s"/"es" plurals as equal,
@@ -1320,6 +1416,22 @@ pub fn parse_shopping_text(text: &str, extra_units: &[String]) -> ParsedShopping
             if let Some(n) = parse_quantity(&last) {
                 amount = Some(n);
                 words.truncate(words.len() - 2);
+            }
+        }
+    }
+
+    // Amount glued to its unit: "7lb chicken" → "7" "lb" "chicken"
+    if amount.is_none() && words.len() >= 2 {
+        let first = words[0];
+        if let Some(at) = first.find(|c: char| c.is_alphabetic()).filter(|&at| at > 0) {
+            let (num, unit) = first.split_at(at);
+            let unit_word = unit.trim_end_matches('.');
+            let is_unit = unit_group(unit_word).is_some()
+                || extra_units
+                    .iter()
+                    .any(|u| u.eq_ignore_ascii_case(unit_word));
+            if is_unit && parse_quantity(num).is_some() {
+                words.splice(0..1, [num, unit]);
             }
         }
     }
@@ -3517,11 +3629,11 @@ impl TandoorMcpServer {
 
     // Inventory management tools
     #[tool(
-        description = "Update pantry inventory status (on hand / not on hand). Tandoor tracks only whether a food is on hand, not how much. Foods are matched by exact name or plural (case-insensitive); foods that don't exist yet are created when marked available, unless create_missing is false.",
+        description = "Record what food is on hand, with quantities. Each item is plain words like \"7 lb chicken breast\" or a food plus amount/unit/location; quantities go into Tandoor's inventory (Freezer / Fridge / Pantry) and the food is marked on hand. By default the amount SETS how much there is (\"I have 7 lb\"); add: true adds to it (\"bought 2 more lb\"). Without an amount only the on-hand flag is set. available: false (or amount 0) clears the quantity and unmarks the food. Foods are matched by exact name or plural (case-insensitive) and created if missing unless create_missing is false. Ask the user for the location if it matters and they didn't say (default: where the food already is, else Pantry).",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
-            idempotent_hint = true,
+            idempotent_hint = false,
             open_world_hint = false
         )
     )]
@@ -3529,100 +3641,327 @@ impl TandoorMcpServer {
         &self,
         Parameters(params): Parameters<UpdatePantryParams>,
     ) -> Result<CallToolResult, McpError> {
-        // Ensure we're authenticated before making API calls
         let client = match self.ensure_authenticated().await {
             Ok(client) => client,
             Err(e) => {
                 tracing::error!("Authentication failed in update_pantry: {}", e);
-                let error = json!({
-                    "error": "Authentication Error",
-                    "message": "Failed to authenticate with Tandoor",
-                    "details": e.to_string(),
-                    "suggestion": "Check your Tandoor credentials and server connectivity"
-                });
                 return Ok(CallToolResult::error(vec![Content::text(
-                    serde_json::to_string_pretty(&error).unwrap(),
+                    json!({"error": "Authentication Error", "details": e.to_string()}).to_string(),
                 )]));
             }
         };
 
         let mut updated = Vec::new();
         let mut errors = Vec::new();
-
         let create_missing = params.create_missing.unwrap_or(true);
 
+        // Loaded on first use: units (id + name) and inventory locations
+        let mut units: Option<Vec<serde_json::Value>> = None;
+        let mut locations: Option<Vec<serde_json::Value>> = None;
+
         for item in params.items {
-            match find_food_by_name(&client, &item.food).await {
-                Ok((existing, candidates)) => {
-                    // Resolve to (food id, created), creating the food if allowed
-                    let resolved = match existing {
-                        Some(id) => Ok((id, false)),
-                        None if item.available && create_missing => {
-                            let request = crate::client::types::NewFoodRequest {
-                                name: item.food.trim().to_string(),
-                                food_onhand: true,
-                                supermarket_category: item.supermarket_category.clone().map(
-                                    |name| crate::client::types::SupermarketCategoryRef { name },
-                                ),
-                            };
-                            client
-                                .create_food(request)
-                                .await
-                                .map(|f| (f.id, true))
-                                .map_err(|e| {
-                                    json!({
-                                        "food": item.food,
-                                        "error": "Failed to create food",
-                                        "details": e.to_string()
-                                    })
-                                })
-                        }
-                        None => Err(json!({
-                            "food": item.food,
-                            "error": "Food not found",
-                            "similar_foods": candidates,
-                            "suggestion": "Use the exact name of an existing food, or mark it available with create_missing enabled to create it"
-                        })),
-                    };
+            let label = item.food.clone();
+            let err = |error: &str, details: String| json!({"food": label, "error": error, "details": details});
 
-                    let (food_id, created) = match resolved {
-                        Ok(r) => r,
-                        Err(err) => {
-                            errors.push(err);
-                            continue;
-                        }
-                    };
+            if units.is_none() {
+                match client.api_list_all("unit").await {
+                    Ok(u) => units = Some(u),
+                    Err(e) => {
+                        errors.push(err("Failed to load units", e.to_string()));
+                        continue;
+                    }
+                }
+            }
+            let unit_list = units.as_mut().unwrap();
+            let typed_units: Vec<crate::client::types::Unit> = unit_list
+                .iter()
+                .filter_map(|u| serde_json::from_value(u.clone()).ok())
+                .collect();
+            let unit_names: Vec<String> = typed_units.iter().map(|u| u.name.clone()).collect();
 
-                    // Always patch: Tandoor's create returns an already-existing food unchanged
+            // Amount/unit from the fields, else read from the text ("7 lb chicken breast")
+            let parsed = if item.amount.is_some() {
+                ParsedShoppingItem {
+                    food: item.food.trim().to_string(),
+                    amount: item.amount,
+                    unit: None,
+                }
+            } else {
+                parse_shopping_text(&item.food, &unit_names)
+            };
+            let unit_input = item
+                .unit
+                .clone()
+                .filter(|u| !u.trim().is_empty())
+                .or(parsed.unit.clone());
+            let amount = parsed.amount;
+            if parsed.food.is_empty() {
+                errors.push(err("No food name", String::new()));
+                continue;
+            }
+            if amount.is_some_and(|a| a < 0.0 || !a.is_finite()) {
+                errors.push(err("Amount must be zero or more", String::new()));
+                continue;
+            }
+            let removing = item.available == Some(false) || amount == Some(0.0);
+
+            // Resolve the food, creating it if allowed
+            let food_id = match find_food_by_name(&client, &parsed.food).await {
+                Ok((Some(id), _)) => Ok((id, false)),
+                Ok((None, candidates)) if removing || !create_missing => Err(json!({
+                    "food": label,
+                    "error": "Food not found",
+                    "similar_foods": candidates,
+                    "suggestion": "Use the exact name of an existing food, or mark it available with create_missing enabled to create it"
+                })),
+                Ok((None, _)) => client
+                    .create_food(crate::client::types::NewFoodRequest {
+                        name: parsed.food.clone(),
+                        food_onhand: true,
+                        supermarket_category: item
+                            .supermarket_category
+                            .clone()
+                            .map(|name| crate::client::types::SupermarketCategoryRef { name }),
+                    })
+                    .await
+                    .map(|f| (f.id, true))
+                    .map_err(|e| err("Failed to create food", e.to_string())),
+                Err(e) => Err(err("Failed to search for food", e.to_string())),
+            };
+            let (food_id, created) = match food_id {
+                Ok(r) => r,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+
+            // Plain on-hand flag, no quantity: the old behaviour
+            if amount.is_none() && !removing {
+                match client.update_food_availability(food_id, true).await {
+                    Ok(food) => updated.push(json!({
+                        "id": food.id,
+                        "name": food.name,
+                        "available": food.food_onhand,
+                        "status": if created { "created" } else { "updated" }
+                    })),
+                    Err(e) => errors.push(err("Failed to update availability", e.to_string())),
+                }
+                continue;
+            }
+
+            if locations.is_none() {
+                match client.api_list_all("inventory-location").await {
+                    Ok(l) => locations = Some(l),
+                    Err(e) => {
+                        errors.push(err("Failed to load inventory locations", e.to_string()));
+                        continue;
+                    }
+                }
+            }
+            let location_list = locations.as_ref().unwrap();
+
+            let food_query = [("food_id", food_id.to_string()), ("empty", "1".to_string())];
+            let entries = match client
+                .api_list_all_query("inventory-entry", &food_query)
+                .await
+            {
+                Ok(e) => e,
+                Err(e) => {
+                    errors.push(err("Failed to load inventory", e.to_string()));
+                    continue;
+                }
+            };
+
+            if removing {
+                let only = match item.location.as_deref().filter(|l| !l.trim().is_empty()) {
+                    None => None,
+                    Some(name) => {
+                        match choose_inventory_location(Some(name), location_list, &[], None) {
+                            Ok(l) => l["id"].as_i64(),
+                            Err(e) => {
+                                errors.push(err("Unknown location", e));
+                                continue;
+                            }
+                        }
+                    }
+                };
+                let mut cleared = Vec::new();
+                let mut failed = false;
+                for e in entries
+                    .iter()
+                    .filter(|e| e["amount"].as_f64().unwrap_or(0.0) > 0.0)
+                    .filter(|e| only.is_none() || e["inventory_location"]["id"].as_i64() == only)
+                {
+                    let id = e["id"].as_i64().unwrap_or_default();
                     match client
-                        .update_food_availability(food_id, item.available)
+                        .api_update("inventory-entry", id, json!({"amount": 0}))
                         .await
                     {
-                        Ok(updated_food) => {
-                            updated.push(json!({
-                                "id": updated_food.id,
-                                "name": updated_food.name,
-                                "available": updated_food.food_onhand,
-                                "status": if created { "created" } else { "updated" }
-                            }));
-                        }
-                        Err(e) => {
-                            errors.push(json!({
-                                "food": item.food,
-                                "error": "Failed to update availability",
-                                "details": e.to_string()
-                            }));
+                        Ok(_) => cleared.push(inventory_entry_summary(e)),
+                        Err(x) => {
+                            errors.push(err("Failed to clear inventory entry", x.to_string()));
+                            failed = true;
                         }
                     }
                 }
-                Err(e) => {
-                    errors.push(json!({
-                        "food": item.food,
-                        "error": "Failed to search for food",
-                        "details": e.to_string()
-                    }));
+                let cleared_ids: Vec<i64> = cleared
+                    .iter()
+                    .filter_map(|c| c["entry_id"].as_i64())
+                    .collect();
+                let remaining: Vec<serde_json::Value> = entries
+                    .iter()
+                    .filter(|e| e["amount"].as_f64().unwrap_or(0.0) > 0.0)
+                    .filter(|e| !cleared_ids.contains(&e["id"].as_i64().unwrap_or_default()))
+                    .map(inventory_entry_summary)
+                    .collect();
+                if failed {
+                    continue;
                 }
+                match client
+                    .update_food_availability(food_id, !remaining.is_empty())
+                    .await
+                {
+                    Ok(food) => updated.push(json!({
+                        "id": food.id,
+                        "name": food.name,
+                        "available": food.food_onhand,
+                        "status": "removed",
+                        "cleared": cleared,
+                        "still_on_hand": remaining,
+                    })),
+                    Err(e) => errors.push(err("Failed to update availability", e.to_string())),
+                }
+                continue;
             }
+
+            // Unit: given, else the unit already used for this food, else "each"
+            let unit_name = match unit_input.as_deref() {
+                Some(u) => resolve_unit_name(u, &typed_units),
+                None => entries
+                    .iter()
+                    .find(|e| e["amount"].as_f64().unwrap_or(0.0) > 0.0)
+                    .or_else(|| entries.first())
+                    .and_then(|e| e["unit"]["name"].as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| resolve_unit_name("each", &typed_units)),
+            };
+            let existing_unit = unit_list
+                .iter()
+                .find(|u| {
+                    u["name"]
+                        .as_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&unit_name))
+                })
+                .cloned();
+            let unit = match existing_unit {
+                Some(u) => u,
+                None => match client.api_create("unit", json!({"name": unit_name})).await {
+                    Ok(u) => {
+                        unit_list.push(u.clone());
+                        u
+                    }
+                    Err(e) => {
+                        errors.push(err("Failed to create unit", e.to_string()));
+                        continue;
+                    }
+                },
+            };
+            let unit_id = unit["id"].as_i64();
+
+            let location = match choose_inventory_location(
+                item.location.as_deref(),
+                location_list,
+                &entries,
+                unit_id,
+            ) {
+                Ok(l) => l,
+                Err(e) => {
+                    errors.push(err("Unknown location", e));
+                    continue;
+                }
+            };
+            let location_id = location["id"].as_i64();
+
+            let target = entries.iter().find(|e| {
+                e["inventory_location"]["id"].as_i64() == location_id
+                    && e["unit"]["id"].as_i64() == unit_id
+            });
+            let amount = amount.unwrap_or_default();
+            let add = item.add.unwrap_or(false);
+            let mut body = serde_json::Map::new();
+            if let Some(d) = item.expires.as_deref().filter(|d| !d.trim().is_empty()) {
+                if chrono::NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d").is_err() {
+                    errors.push(err(
+                        "Invalid expires date",
+                        format!("'{d}' is not YYYY-MM-DD"),
+                    ));
+                    continue;
+                }
+                body.insert("expires".into(), json!(d.trim()));
+            }
+            if let Some(n) = item.note.as_deref() {
+                body.insert("note".into(), json!(n));
+            }
+            let result = match target {
+                Some(e) => {
+                    let previous = e["amount"].as_f64().unwrap_or(0.0);
+                    let new = if add { previous + amount } else { amount };
+                    body.insert("amount".into(), json!(new));
+                    let id = e["id"].as_i64().unwrap_or_default();
+                    client
+                        .api_update("inventory-entry", id, serde_json::Value::Object(body))
+                        .await
+                        .map(|v| (v, Some(previous)))
+                }
+                None => {
+                    body.insert("amount".into(), json!(amount));
+                    body.insert("food".into(), json!({"id": food_id, "name": parsed.food}));
+                    body.insert("inventory_location".into(), location.clone());
+                    body.insert(
+                        "unit".into(),
+                        json!({"id": unit["id"], "name": unit["name"]}),
+                    );
+                    client
+                        .api_create("inventory-entry", serde_json::Value::Object(body))
+                        .await
+                        .map(|v| (v, None))
+                }
+            };
+            let (entry, previous) = match result {
+                Ok(r) => r,
+                Err(e) => {
+                    errors.push(err("Failed to save inventory entry", e.to_string()));
+                    continue;
+                }
+            };
+            if let Err(e) = client.update_food_availability(food_id, true).await {
+                errors.push(err(
+                    "Saved the quantity but failed to mark on hand",
+                    e.to_string(),
+                ));
+            }
+            let entry_id = entry["id"].as_i64();
+            let others: Vec<serde_json::Value> = entries
+                .iter()
+                .filter(|e| e["id"].as_i64() != entry_id)
+                .filter(|e| e["amount"].as_f64().unwrap_or(0.0) > 0.0)
+                .map(inventory_entry_summary)
+                .collect();
+            let mut out = inventory_entry_summary(&entry);
+            out["status"] = json!(match (created, previous) {
+                (true, _) => "created food",
+                (false, None) => "added to inventory",
+                (false, Some(_)) if add => "added",
+                (false, Some(_)) => "set",
+            });
+            if let Some(p) = previous {
+                out["previous_amount"] = json!(p);
+            }
+            if !others.is_empty() {
+                out["other_entries_for_this_food"] = json!(others);
+            }
+            updated.push(out);
         }
 
         let result = json!({
@@ -3630,7 +3969,63 @@ impl TandoorMcpServer {
             "errors": errors,
             "summary": format!("Updated {} items, {} errors", updated.len(), errors.len())
         });
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::to_string_pretty(&result).unwrap(),
+        )]))
+    }
 
+    #[tool(
+        description = "List what is on hand in Tandoor's inventory with quantities (food, amount, unit, location, expiry), e.g. \"how much chicken do I have?\". Optional filters: food (name contains) and location (Freezer / Fridge / Pantry).",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_inventory(
+        &self,
+        Parameters(params): Parameters<GetInventoryParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let fail = |message: String| {
+            Ok(CallToolResult::error(vec![Content::text(
+                json!({"error": "Failed to get inventory", "details": message}).to_string(),
+            )]))
+        };
+        let client = match self.ensure_authenticated().await {
+            Ok(c) => c,
+            Err(e) => return fail(format!("Authentication failed: {e}")),
+        };
+        let mut query = Vec::new();
+        if let Some(name) = params.location.as_deref().filter(|l| !l.trim().is_empty()) {
+            let locations = match client.api_list_all("inventory-location").await {
+                Ok(l) => l,
+                Err(e) => return fail(e.to_string()),
+            };
+            match choose_inventory_location(Some(name), &locations, &[], None) {
+                Ok(l) => query.push(("inventory_location_id", l["id"].to_string())),
+                Err(e) => return fail(e),
+            }
+        }
+        let entries = match client.api_list_all_query("inventory-entry", &query).await {
+            Ok(e) => e,
+            Err(e) => return fail(e.to_string()),
+        };
+        let needle = params.food.as_deref().map(|f| f.trim().to_lowercase());
+        let mut items: Vec<serde_json::Value> = entries
+            .iter()
+            .filter(|e| {
+                needle.as_deref().is_none_or(|n| {
+                    e["food"]["name"]
+                        .as_str()
+                        .is_some_and(|f| f.to_lowercase().contains(n))
+                })
+            })
+            .map(inventory_entry_summary)
+            .collect();
+        let key = |v: &serde_json::Value| {
+            (
+                v["location"].as_str().unwrap_or("").to_string(),
+                v["food"].as_str().unwrap_or("").to_lowercase(),
+            )
+        };
+        items.sort_by_key(key);
+        let result = json!({"count": items.len(), "items": items});
         Ok(CallToolResult::success(vec![Content::text(
             serde_json::to_string_pretty(&result).unwrap(),
         )]))
@@ -5536,7 +5931,7 @@ impl ServerHandler for TandoorMcpServer {
                 get_shopping_list, search_foods, get_keywords, get_units, get_meal_plans, \
                 get_meal_types, get_cook_log, suggest_from_inventory, get_recipe_books, \
                 get_recipe_book_entries, get_supermarkets, get_unit_conversions, find_duplicate_foods, \
-                get_shopping_lists, get_shopping_list_recipes, get_supermarket_categories. \
+                get_shopping_lists, get_shopping_list_recipes, get_supermarket_categories, get_inventory. \
                 WRITE tools (modify data — confirm intent before calling): create_recipe, \
                 import_recipe_from_url, update_recipe, add_to_shopping_list, \
                 check_shopping_items, update_shopping_list_item, \
@@ -6020,6 +6415,71 @@ mod tests {
     }
 
     #[test]
+    fn parse_shopping_text_splits_amount_glued_to_unit() {
+        let p = |t: &str| parse_shopping_text(t, &["each".to_string()]);
+        assert_eq!(
+            p("7lb chicken breast"),
+            parsed("chicken breast", Some(7.0), Some("lb"))
+        );
+        assert_eq!(
+            p("1.5kg potatoes"),
+            parsed("potatoes", Some(1.5), Some("kg"))
+        );
+        assert_eq!(p("12oz. cheese"), parsed("cheese", Some(12.0), Some("oz")));
+        // Not a unit: left alone
+        assert_eq!(p("7up soda"), parsed("7up soda", None, None));
+        assert_eq!(p("7lb"), parsed("7lb", None, None));
+    }
+
+    fn locations() -> Vec<serde_json::Value> {
+        vec![
+            json!({"id": 1, "name": "Freezer"}),
+            json!({"id": 2, "name": "Fridge"}),
+            json!({"id": 3, "name": "Pantry"}),
+        ]
+    }
+
+    fn entry(id: i64, location: i64, unit: i64, amount: f64) -> serde_json::Value {
+        json!({
+            "id": id, "amount": amount,
+            "inventory_location": {"id": location},
+            "unit": {"id": unit, "name": "u"},
+            "food": {"id": 9, "name": "Chicken Breast"}
+        })
+    }
+
+    #[test]
+    fn inventory_location_uses_requested_name_case_insensitively() {
+        let loc = choose_inventory_location(Some("freezer"), &locations(), &[], None).unwrap();
+        assert_eq!(loc["id"], 1);
+        let err = choose_inventory_location(Some("garage"), &locations(), &[], None).unwrap_err();
+        assert!(err.contains("garage") && err.contains("Pantry"), "{err}");
+    }
+
+    #[test]
+    fn inventory_location_defaults_to_where_the_food_already_is() {
+        // Stocked entry in the same unit wins over a stocked entry in another unit
+        let entries = vec![entry(1, 2, 34, 6.0), entry(2, 1, 11, 3.0)];
+        let loc = choose_inventory_location(None, &locations(), &entries, Some(11)).unwrap();
+        assert_eq!(loc["name"], "Freezer");
+        // Any stocked entry beats an empty one
+        let entries = vec![entry(1, 1, 11, 0.0), entry(2, 2, 34, 6.0)];
+        let loc = choose_inventory_location(None, &locations(), &entries, Some(11)).unwrap();
+        assert_eq!(loc["name"], "Fridge");
+        // Nothing yet: Pantry
+        let loc = choose_inventory_location(None, &locations(), &[], Some(11)).unwrap();
+        assert_eq!(loc["name"], "Pantry");
+        // Blank requested name is treated as not given
+        let loc = choose_inventory_location(Some("  "), &locations(), &[], None).unwrap();
+        assert_eq!(loc["name"], "Pantry");
+    }
+
+    #[test]
+    fn inventory_location_errors_without_locations() {
+        assert!(choose_inventory_location(None, &[], &[], None).is_err());
+    }
+
+    #[test]
     fn resolve_unit_name_reuses_existing_units() {
         let units: Vec<crate::client::types::Unit> = serde_json::from_value(json!([
             {"id": 1, "name": "pound", "plural_name": "pounds", "description": null, "base_unit": null, "type_": null},
@@ -6159,7 +6619,7 @@ mod annotation_tests {
     #[test]
     fn every_tool_declares_annotations() {
         let tools = TandoorMcpServer::tool_router().list_all();
-        assert_eq!(tools.len(), 54, "unexpected tool count");
+        assert_eq!(tools.len(), 55, "unexpected tool count");
 
         for tool in &tools {
             let name = tool.name.as_ref();

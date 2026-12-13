@@ -704,8 +704,22 @@ impl TandoorClient {
 
     /// Every object of a resource, following pagination.
     pub async fn api_list_all(&self, resource: &str) -> Result<Vec<serde_json::Value>> {
+        self.api_list_all_query(resource, &[]).await
+    }
+
+    /// Every object of a resource matching the query parameters, following pagination.
+    pub async fn api_list_all_query(
+        &self,
+        resource: &str,
+        query: &[(&str, String)],
+    ) -> Result<Vec<serde_json::Value>> {
         let auth_header = self.get_auth_header()?;
-        let mut url = Some(format!("{}/api/{resource}/?page_size=100", self.base_url));
+        let mut first = reqwest::Url::parse(&format!("{}/api/{resource}/", self.base_url))?;
+        first
+            .query_pairs_mut()
+            .append_pair("page_size", "100")
+            .extend_pairs(query.iter().map(|(k, v)| (*k, v.as_str())));
+        let mut url = Some(first.to_string());
         let mut items = Vec::new();
 
         while let Some(page_url) = url {

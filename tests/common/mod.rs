@@ -67,6 +67,27 @@ pub struct DockerEnvironment;
 
 impl DockerEnvironment {
     pub fn is_running() -> bool {
+        // CI starts Tandoor with a plain `docker run` (no compose project), so first ask
+        // Tandoor itself whether it answers at TANDOOR_BASE_URL
+        let base_url = std::env::var("TANDOOR_BASE_URL")
+            .unwrap_or_else(|_| "http://localhost:8080".to_string());
+        let answers = Command::new("curl")
+            .args([
+                "-s",
+                "-o",
+                "/dev/null",
+                "--max-time",
+                "5",
+                &format!("{}/api/", base_url.trim_end_matches('/')),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if answers {
+            return true;
+        }
+
         let output = Command::new("docker")
             .args(["compose", "ps", "-q", "web_recipes"])
             .stdout(Stdio::piped())

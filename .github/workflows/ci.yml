@@ -133,10 +133,10 @@ jobs:
       - name: Run integration tests
         env:
           TANDOOR_BASE_URL: http://localhost:8080
+        # The token is created directly (no rate-limited login), so failures are real.
         run: |
+          set -o pipefail
           cargo test --no-fail-fast -- --test-threads=1 --skip test_types 2>&1 | tee test-output.txt
-          # Integration tests can be flaky due to rate limits; warn but don't fail CI
-          exit 0
 
   # Security audit — informational only, never blocks CI
   security:

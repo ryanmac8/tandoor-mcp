@@ -21,7 +21,9 @@
 //! client.authenticate("username".to_string(), "password".to_string()).await?;
 //!
 //! // Search for recipes
-//! let recipes = client.search_recipes(Some("pasta"), Some(10)).await?;
+//! let recipes = client
+//!     .search_recipes(Some("pasta"), Some(10), None, None, None, None, None)
+//!     .await?;
 //! println!("Found {} recipes", recipes.count);
 //! # Ok(())
 //! # }

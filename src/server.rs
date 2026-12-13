@@ -2011,6 +2011,7 @@ static GLOBAL_CREDENTIALS: OnceLock<(String, String)> = OnceLock::new();
 /// ```no_run
 /// use mcp_tandoor::server::TandoorMcpServer;
 ///
+/// # async fn example() -> anyhow::Result<()> {
 /// // Create server with credentials
 /// let server = TandoorMcpServer::new_with_credentials(
 ///     "http://localhost:8080".to_string(),
@@ -2019,7 +2020,9 @@ static GLOBAL_CREDENTIALS: OnceLock<(String, String)> = OnceLock::new();
 /// );
 ///
 /// // Or set a pre-authenticated token
-/// server.set_global_auth_token("your_token".to_string()).await.unwrap();
+/// server.set_global_auth_token("your_token".to_string()).await?;
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Clone)]
 pub struct TandoorMcpServer {

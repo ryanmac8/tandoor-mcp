@@ -56,10 +56,12 @@ const MEAL_PLAN_ANY_DATE: &str = "from_date=1900-01-01&to_date=9999-12-31";
 /// // Authenticate
 /// client.authenticate("username".to_string(), "password".to_string()).await?;
 ///
-/// // Search recipes
-/// let recipes = client.search_recipes(Some("pasta"), Some(10)).await?;
+/// // Search recipes: query and limit, then keyword, food, cooking-time, rating and random filters
+/// let recipes = client
+///     .search_recipes(Some("pasta"), Some(10), None, None, None, None, None)
+///     .await?;
 ///
-/// // Get recipe details  
+/// // Get recipe details
 /// if let Some(recipe) = recipes.results.first() {
 ///     let details = client.get_recipe(recipe.id).await?;
 ///     println!("Recipe: {}", details.name);

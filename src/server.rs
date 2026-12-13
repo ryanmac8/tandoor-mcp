@@ -6910,7 +6910,7 @@ mod annotation_tests {
     #[test]
     fn every_tool_declares_annotations() {
         let tools = TandoorMcpServer::tool_router().list_all();
-        assert_eq!(tools.len(), 55, "unexpected tool count");
+        assert_eq!(tools.len(), 56, "unexpected tool count");
 
         for tool in &tools {
             let name = tool.name.as_ref();

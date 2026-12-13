@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-rmcp = { version = "0.3", features = ["server", "transport-streamable-http-server", "transport-worker"] }
+rmcp = { version = "2.1", features = ["server", "transport-streamable-http-server", "transport-worker"] }
 axum = "0.8"
 reqwest = { version = "0.13", features = ["json", "multipart"] }
 serde = { version = "1.0", features = ["derive"] }

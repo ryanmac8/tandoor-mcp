@@ -11,6 +11,8 @@
 //! - `TANDOOR_USERNAME`: Tandoor username (used only when TANDOOR_AUTH_TOKEN is not set)
 //! - `TANDOOR_PASSWORD`: Tandoor password (used only when TANDOOR_AUTH_TOKEN is not set)
 //! - `BIND_ADDR`: Address to bind the MCP server (default: 0.0.0.0:3001)
+//! - `MCP_ALLOWED_HOSTS`: Comma-separated Host header values to accept (e.g. `mcp.example.com,10.0.0.5:3091`).
+//!   Unset accepts any host, as before; set it when the server is reachable from a browser.
 //! - `RUST_LOG`: Logging level (info, debug, trace, etc.)
 
 use mcp_tandoor::server::TandoorMcpServer;
@@ -82,10 +84,7 @@ async fn main() -> anyhow::Result<()> {
         // Stateless: each POST is served on its own, so clients that don't
         // carry Mcp-Session-Id between requests (e.g. Gemini) still work.
         // Nothing here is per-session; auth lives in process-wide globals.
-        StreamableHttpServerConfig {
-            stateful_mode: false,
-            ..Default::default()
-        },
+        http_config(),
     );
 
     let router = axum::Router::new().nest_service("/mcp", service);
@@ -100,4 +99,23 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     Ok(())
+}
+
+/// Stateless Streamable HTTP config. rmcp 2 accepts only loopback Host headers by
+/// default; this server is normally reached by LAN IP or a proxy hostname, so the
+/// check stays off unless MCP_ALLOWED_HOSTS lists the hosts to accept.
+fn http_config() -> StreamableHttpServerConfig {
+    let config = StreamableHttpServerConfig::default().with_stateful_mode(false);
+    match env::var("MCP_ALLOWED_HOSTS") {
+        Ok(hosts) if !hosts.trim().is_empty() => {
+            let hosts: Vec<String> = hosts
+                .split(',')
+                .map(|h| h.trim().to_string())
+                .filter(|h| !h.is_empty())
+                .collect();
+            tracing::info!("Accepting Host headers: {}", hosts.join(", "));
+            config.with_allowed_hosts(hosts)
+        }
+        _ => config.disable_allowed_hosts(),
+    }
 }

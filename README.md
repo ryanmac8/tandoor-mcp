@@ -176,6 +176,7 @@ curl -X GET http://your-tandoor-url/api/keyword/ \
 | `TANDOOR_USERNAME`   | Username (only used when `TANDOOR_AUTH_TOKEN` is not set) | `admin`                  |
 | `TANDOOR_PASSWORD`   | Password (only used when `TANDOOR_AUTH_TOKEN` is not set) | `admin`                  |
 | `BIND_ADDR`          | Address and port for the MCP server                       | `0.0.0.0:3001`           |
+| `MCP_ALLOWED_HOSTS`  | Comma-separated Host headers to accept (unset = any)       | unset                    |
 | `RUST_LOG`           | Log level (`info`, `debug`, `trace`, …)                   | `info`                   |
 
 `TANDOOR_AUTH_TOKEN` is strongly preferred. Tandoor limits the `/api-token-auth/` login endpoint to **10 requests per day per IP**; a token bypasses this entirely.

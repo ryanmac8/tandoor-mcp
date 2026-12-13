@@ -20,14 +20,11 @@
 //! to work around Tandoor's strict rate limiting (10 auth requests per day).
 
 use rmcp::{
-    handler::server::{router::tool::ToolRouter, tool::Parameters},
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::*,
-    schemars,
-    service::RequestContext,
-    tool, tool_handler, tool_router, ErrorData as McpError, RoleServer, ServerHandler,
+    schemars, tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler,
 };
 use serde_json::json;
-use std::future::Future;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use tokio::sync::Mutex;
@@ -982,13 +979,13 @@ macro_rules! auth_or_return {
 }
 
 fn tool_ok(value: serde_json::Value) -> Result<CallToolResult, McpError> {
-    Ok(CallToolResult::success(vec![Content::text(
+    Ok(CallToolResult::success(vec![ContentBlock::text(
         serde_json::to_string_pretty(&value).unwrap(),
     )]))
 }
 
 fn tool_err(error: &str, details: impl std::fmt::Display) -> Result<CallToolResult, McpError> {
-    Ok(CallToolResult::error(vec![Content::text(
+    Ok(CallToolResult::error(vec![ContentBlock::text(
         json!({"error": error, "details": details.to_string()}).to_string(),
     )]))
 }
@@ -2199,7 +2196,7 @@ impl TandoorMcpServer {
                     "details": e.to_string(),
                     "suggestion": "Check your Tandoor credentials and server connectivity"
                 });
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&error).unwrap(),
                 )]));
             }
@@ -2279,7 +2276,7 @@ impl TandoorMcpServer {
                     )
                 });
 
-                Ok(CallToolResult::success(vec![Content::text(
+                Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&result).unwrap(),
                 )]))
             }
@@ -2288,7 +2285,7 @@ impl TandoorMcpServer {
                     "error": "Failed to search recipes",
                     "details": e.to_string()
                 });
-                Ok(CallToolResult::error(vec![Content::text(
+                Ok(CallToolResult::error(vec![ContentBlock::text(
                     error.to_string(),
                 )]))
             }
@@ -2314,7 +2311,7 @@ impl TandoorMcpServer {
                     "details": e.to_string(),
                     "suggestion": "Check your Tandoor credentials and server connectivity"
                 });
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&error).unwrap(),
                 )]));
             }
@@ -2370,7 +2367,7 @@ impl TandoorMcpServer {
                     "scaling_applied": scaling_factor != 1.0
                 });
 
-                Ok(CallToolResult::success(vec![Content::text(
+                Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&result).unwrap(),
                 )]))
             }
@@ -2379,7 +2376,7 @@ impl TandoorMcpServer {
                     "error": "Failed to get recipe details",
                     "details": e.to_string()
                 });
-                Ok(CallToolResult::error(vec![Content::text(
+                Ok(CallToolResult::error(vec![ContentBlock::text(
                     error.to_string(),
                 )]))
             }
@@ -2409,7 +2406,7 @@ impl TandoorMcpServer {
                     "details": e.to_string(),
                     "suggestion": "Check your Tandoor credentials and server connectivity"
                 });
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&error).unwrap(),
                 )]));
             }
@@ -2425,7 +2422,7 @@ impl TandoorMcpServer {
 
         let steps = if let Some(step_inputs) = params.steps {
             if let Err(e) = validate_steps(&step_inputs) {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Invalid recipe steps", "details": e}).to_string(),
                 )]));
             }
@@ -2466,7 +2463,7 @@ impl TandoorMcpServer {
                     "message": "Recipe created successfully"
                 });
 
-                Ok(CallToolResult::success(vec![Content::text(
+                Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&result).unwrap(),
                 )]))
             }
@@ -2477,7 +2474,7 @@ impl TandoorMcpServer {
                     "details": e.to_string(),
                     "success": false
                 });
-                Ok(CallToolResult::error(vec![Content::text(
+                Ok(CallToolResult::error(vec![ContentBlock::text(
                     error.to_string(),
                 )]))
             }
@@ -2499,14 +2496,14 @@ impl TandoorMcpServer {
         let client = match self.ensure_authenticated().await {
             Ok(c) => c,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Authentication Error", "details": e.to_string()}).to_string(),
                 )]));
             }
         };
 
         let fail = |error: &str, details: String| {
-            Ok(CallToolResult::error(vec![Content::text(
+            Ok(CallToolResult::error(vec![ContentBlock::text(
                 json!({"error": error, "details": details}).to_string(),
             )]))
         };
@@ -2515,7 +2512,7 @@ impl TandoorMcpServer {
             Err(e) => return fail("Failed to import recipe", e.to_string()),
         };
         if parsed.error {
-            return Ok(CallToolResult::error(vec![Content::text(
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
                 json!({
                     "error": "Import failed",
                     "message": parsed.msg,
@@ -2609,13 +2606,13 @@ impl TandoorMcpServer {
         let client = match self.ensure_authenticated().await {
             Ok(c) => c,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Authentication Error", "details": e.to_string()}).to_string(),
                 )]));
             }
         };
         let fail = |message: String| {
-            Ok(CallToolResult::error(vec![Content::text(
+            Ok(CallToolResult::error(vec![ContentBlock::text(
                 json!({"error": "Failed to add to shopping list", "details": message}).to_string(),
             )]))
         };
@@ -2778,7 +2775,7 @@ impl TandoorMcpServer {
             }
         }
 
-        Ok(CallToolResult::success(vec![Content::text(
+        Ok(CallToolResult::success(vec![ContentBlock::text(
             serde_json::to_string_pretty(&json!({
                 "items": results,
                 "errors": errors,
@@ -2807,7 +2804,7 @@ impl TandoorMcpServer {
                     "details": e.to_string(),
                     "suggestion": "Check your Tandoor credentials and server connectivity"
                 });
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&error).unwrap(),
                 )]));
             }
@@ -2872,7 +2869,7 @@ impl TandoorMcpServer {
                     })
                 };
 
-                Ok(CallToolResult::success(vec![Content::text(
+                Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&result).unwrap(),
                 )]))
             }
@@ -2882,7 +2879,7 @@ impl TandoorMcpServer {
                     "error": "Failed to get shopping list",
                     "details": e.to_string()
                 });
-                Ok(CallToolResult::error(vec![Content::text(
+                Ok(CallToolResult::error(vec![ContentBlock::text(
                     error.to_string(),
                 )]))
             }
@@ -2908,7 +2905,7 @@ impl TandoorMcpServer {
                     "details": e.to_string(),
                     "suggestion": "Check your Tandoor credentials and server connectivity"
                 });
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&error).unwrap(),
                 )]));
             }
@@ -2943,7 +2940,7 @@ impl TandoorMcpServer {
                     "has_previous": response.previous.is_some()
                 });
 
-                Ok(CallToolResult::success(vec![Content::text(
+                Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&result).unwrap(),
                 )]))
             }
@@ -2957,7 +2954,7 @@ impl TandoorMcpServer {
                     "error": "Failed to search foods",
                     "details": e.to_string()
                 });
-                Ok(CallToolResult::error(vec![Content::text(
+                Ok(CallToolResult::error(vec![ContentBlock::text(
                     error.to_string(),
                 )]))
             }
@@ -3018,7 +3015,7 @@ impl TandoorMcpServer {
                     "details": e.to_string(),
                     "suggestion": "Check your Tandoor credentials and server connectivity"
                 });
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&error).unwrap(),
                 )]));
             }
@@ -3044,7 +3041,7 @@ impl TandoorMcpServer {
                     "total_count": response.count
                 });
 
-                Ok(CallToolResult::success(vec![Content::text(
+                Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&result).unwrap(),
                 )]))
             }
@@ -3075,7 +3072,7 @@ impl TandoorMcpServer {
                     })
                 };
 
-                Ok(CallToolResult::error(vec![Content::text(
+                Ok(CallToolResult::error(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&error_details).unwrap(),
                 )]))
             }
@@ -3104,7 +3101,7 @@ impl TandoorMcpServer {
                     "details": e.to_string(),
                     "suggestion": "Check your Tandoor credentials and server connectivity"
                 });
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&error).unwrap(),
                 )]));
             }
@@ -3133,7 +3130,7 @@ impl TandoorMcpServer {
                     "total_count": response.count
                 });
 
-                Ok(CallToolResult::success(vec![Content::text(
+                Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&result).unwrap(),
                 )]))
             }
@@ -3143,7 +3140,7 @@ impl TandoorMcpServer {
                     "error": "Failed to get units",
                     "details": e.to_string()
                 });
-                Ok(CallToolResult::error(vec![Content::text(
+                Ok(CallToolResult::error(vec![ContentBlock::text(
                     error.to_string(),
                 )]))
             }
@@ -3170,7 +3167,7 @@ impl TandoorMcpServer {
                     "details": e.to_string(),
                     "suggestion": "Check your Tandoor credentials and server connectivity"
                 });
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&error).unwrap(),
                 )]));
             }
@@ -3213,7 +3210,7 @@ impl TandoorMcpServer {
                     "meal_type_filter": params.meal_type
                 });
 
-                Ok(CallToolResult::success(vec![Content::text(
+                Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&result).unwrap(),
                 )]))
             }
@@ -3222,7 +3219,7 @@ impl TandoorMcpServer {
                     "error": "Failed to get meal plans",
                     "details": e.to_string()
                 });
-                Ok(CallToolResult::error(vec![Content::text(
+                Ok(CallToolResult::error(vec![ContentBlock::text(
                     error.to_string(),
                 )]))
             }
@@ -3263,7 +3260,7 @@ impl TandoorMcpServer {
                 } else {
                     "Use one of the available meal type IDs, or create one with create_meal_type"
                 };
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({
                         "error": format!("Meal type {} does not exist", params.meal_type),
                         "available_meal_types": available,
@@ -3534,7 +3531,7 @@ impl TandoorMcpServer {
         let client = match self.ensure_authenticated().await {
             Ok(c) => c,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Authentication Error", "details": e.to_string()}).to_string(),
                 )]));
             }
@@ -3542,7 +3539,7 @@ impl TandoorMcpServer {
         let entries = match client.get_all_shopping_entries().await {
             Ok(e) => e,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Failed to get shopping list", "details": e.to_string()})
                         .to_string(),
                 )]));
@@ -3588,7 +3585,7 @@ impl TandoorMcpServer {
             }
         }
 
-        Ok(CallToolResult::success(vec![Content::text(
+        Ok(CallToolResult::success(vec![ContentBlock::text(
             serde_json::to_string_pretty(&json!({
                 "updated": updated,
                 "errors": errors,
@@ -3733,7 +3730,7 @@ impl TandoorMcpServer {
         let client = match self.ensure_authenticated().await {
             Ok(c) => c,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Authentication Error", "details": e.to_string()}).to_string(),
                 )]));
             }
@@ -3741,7 +3738,7 @@ impl TandoorMcpServer {
         let entries = match client.get_all_shopping_entries().await {
             Ok(e) => e,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Failed to get shopping list", "details": e.to_string()})
                         .to_string(),
                 )]));
@@ -3769,7 +3766,7 @@ impl TandoorMcpServer {
             }
         }
 
-        Ok(CallToolResult::success(vec![Content::text(
+        Ok(CallToolResult::success(vec![ContentBlock::text(
             serde_json::to_string_pretty(&json!({
                 "removed": removed,
                 "errors": errors,
@@ -3799,7 +3796,7 @@ impl TandoorMcpServer {
                     "details": e.to_string(),
                     "suggestion": "Check your Tandoor credentials and server connectivity"
                 });
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&error).unwrap(),
                 )]));
             }
@@ -3855,7 +3852,7 @@ impl TandoorMcpServer {
                         removed_items.len(), pantry_updates.len())
                 });
 
-                Ok(CallToolResult::success(vec![Content::text(
+                Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&result).unwrap(),
                 )]))
             }
@@ -3864,7 +3861,7 @@ impl TandoorMcpServer {
                     "error": "Failed to get shopping list",
                     "details": e.to_string()
                 });
-                Ok(CallToolResult::error(vec![Content::text(
+                Ok(CallToolResult::error(vec![ContentBlock::text(
                     error.to_string(),
                 )]))
             }
@@ -3889,7 +3886,7 @@ impl TandoorMcpServer {
             Ok(client) => client,
             Err(e) => {
                 tracing::error!("Authentication failed in update_pantry: {}", e);
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Authentication Error", "details": e.to_string()}).to_string(),
                 )]));
             }
@@ -4226,7 +4223,7 @@ impl TandoorMcpServer {
             "errors": errors,
             "summary": format!("Updated {} items, {} errors", updated.len(), errors.len())
         });
-        Ok(CallToolResult::success(vec![Content::text(
+        Ok(CallToolResult::success(vec![ContentBlock::text(
             serde_json::to_string_pretty(&result).unwrap(),
         )]))
     }
@@ -4240,7 +4237,7 @@ impl TandoorMcpServer {
         Parameters(params): Parameters<GetInventoryParams>,
     ) -> Result<CallToolResult, McpError> {
         let fail = |message: String| {
-            Ok(CallToolResult::error(vec![Content::text(
+            Ok(CallToolResult::error(vec![ContentBlock::text(
                 json!({"error": "Failed to get inventory", "details": message}).to_string(),
             )]))
         };
@@ -4324,7 +4321,7 @@ impl TandoorMcpServer {
             "items": items,
             "on_hand_without_quantity": on_hand_only,
         });
-        Ok(CallToolResult::success(vec![Content::text(
+        Ok(CallToolResult::success(vec![ContentBlock::text(
             serde_json::to_string_pretty(&result).unwrap(),
         )]))
     }
@@ -4630,7 +4627,7 @@ impl TandoorMcpServer {
         let client = match self.ensure_authenticated().await {
             Ok(c) => c,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Authentication Error", "details": e.to_string()}).to_string(),
                 )]));
             }
@@ -4657,7 +4654,7 @@ impl TandoorMcpServer {
             body.insert("source_url".to_string(), json!(v));
         }
         let reject = |message: String| {
-            Ok(CallToolResult::error(vec![Content::text(
+            Ok(CallToolResult::error(vec![ContentBlock::text(
                 json!({"error": "Failed to update recipe", "details": message}).to_string(),
             )]))
         };
@@ -4751,7 +4748,7 @@ impl TandoorMcpServer {
         {
             Ok(r) => r,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Failed to update recipe", "details": e.to_string()})
                         .to_string(),
                 )]));
@@ -4772,7 +4769,7 @@ impl TandoorMcpServer {
             }
         }
 
-        Ok(CallToolResult::success(vec![Content::text(
+        Ok(CallToolResult::success(vec![ContentBlock::text(
             serde_json::to_string_pretty(&json!({
                 "id": recipe.id,
                 "name": recipe.name,
@@ -4873,18 +4870,18 @@ impl TandoorMcpServer {
         let client = match self.ensure_authenticated().await {
             Ok(c) => c,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Authentication Error", "details": e.to_string()}).to_string(),
                 )]));
             }
         };
 
         match client.delete_recipe(params.id).await {
-            Ok(()) => Ok(CallToolResult::success(vec![Content::text(
+            Ok(()) => Ok(CallToolResult::success(vec![ContentBlock::text(
                 json!({"message": format!("Recipe {} deleted successfully", params.id)})
                     .to_string(),
             )])),
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(
                 json!({"error": "Failed to delete recipe", "details": e.to_string()}).to_string(),
             )])),
         }
@@ -4901,7 +4898,7 @@ impl TandoorMcpServer {
         let client = match self.ensure_authenticated().await {
             Ok(c) => c,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Authentication Error", "details": e.to_string()}).to_string(),
                 )]));
             }
@@ -4916,14 +4913,14 @@ impl TandoorMcpServer {
                         json!({"id": b.id, "name": b.name, "description": b.description, "order": b.order})
                     })
                     .collect();
-                Ok(CallToolResult::success(vec![Content::text(
+                Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(
                         &json!({"books": books_json, "total": response.count}),
                     )
                     .unwrap(),
                 )]))
             }
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(
                 json!({"error": "Failed to get recipe books", "details": e.to_string()})
                     .to_string(),
             )])),
@@ -4945,7 +4942,7 @@ impl TandoorMcpServer {
         let client = match self.ensure_authenticated().await {
             Ok(c) => c,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Authentication Error", "details": e.to_string()}).to_string(),
                 )]));
             }
@@ -4958,13 +4955,13 @@ impl TandoorMcpServer {
         };
 
         match client.create_recipe_book(request).await {
-            Ok(book) => Ok(CallToolResult::success(vec![Content::text(
+            Ok(book) => Ok(CallToolResult::success(vec![ContentBlock::text(
                 serde_json::to_string_pretty(
                     &json!({"id": book.id, "name": book.name, "description": book.description}),
                 )
                 .unwrap(),
             )])),
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(
                 json!({"error": "Failed to create recipe book", "details": e.to_string()})
                     .to_string(),
             )])),
@@ -4987,7 +4984,7 @@ impl TandoorMcpServer {
         let client = match self.ensure_authenticated().await {
             Ok(c) => c,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Authentication Error", "details": e.to_string()}).to_string(),
                 )]));
             }
@@ -5005,13 +5002,13 @@ impl TandoorMcpServer {
             .update_recipe_book(params.id, serde_json::Value::Object(body))
             .await
         {
-            Ok(book) => Ok(CallToolResult::success(vec![Content::text(
+            Ok(book) => Ok(CallToolResult::success(vec![ContentBlock::text(
                 serde_json::to_string_pretty(
                     &json!({"id": book.id, "name": book.name, "description": book.description}),
                 )
                 .unwrap(),
             )])),
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(
                 json!({"error": "Failed to update recipe book", "details": e.to_string()})
                     .to_string(),
             )])),
@@ -5033,17 +5030,17 @@ impl TandoorMcpServer {
         let client = match self.ensure_authenticated().await {
             Ok(c) => c,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Authentication Error", "details": e.to_string()}).to_string(),
                 )]));
             }
         };
 
         match client.delete_recipe_book(params.id).await {
-            Ok(()) => Ok(CallToolResult::success(vec![Content::text(
+            Ok(()) => Ok(CallToolResult::success(vec![ContentBlock::text(
                 json!({"message": format!("Recipe book {} deleted", params.id)}).to_string(),
             )])),
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(
                 json!({"error": "Failed to delete recipe book", "details": e.to_string()})
                     .to_string(),
             )])),
@@ -5065,7 +5062,7 @@ impl TandoorMcpServer {
         let client = match self.ensure_authenticated().await {
             Ok(c) => c,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Authentication Error", "details": e.to_string()}).to_string(),
                 )]));
             }
@@ -5090,7 +5087,7 @@ impl TandoorMcpServer {
                     .and_then(|b| b.get("name"))
                     .and_then(|n| n.as_str())
                     .unwrap_or("unknown");
-                Ok(CallToolResult::success(vec![Content::text(
+                Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(&json!({
                         "entry_id": entry.id,
                         "recipe_id": entry.recipe,
@@ -5102,7 +5099,7 @@ impl TandoorMcpServer {
                     .unwrap(),
                 )]))
             }
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(
                 json!({"error": "Failed to add recipe to book", "details": e.to_string()})
                     .to_string(),
             )])),
@@ -5124,17 +5121,17 @@ impl TandoorMcpServer {
         let client = match self.ensure_authenticated().await {
             Ok(c) => c,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Authentication Error", "details": e.to_string()}).to_string(),
                 )]));
             }
         };
 
         match client.remove_from_recipe_book(params.id).await {
-            Ok(()) => Ok(CallToolResult::success(vec![Content::text(
+            Ok(()) => Ok(CallToolResult::success(vec![ContentBlock::text(
                 json!({"message": format!("Removed recipe book entry {}", params.id)}).to_string(),
             )])),
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(
                 json!({"error": "Failed to remove from recipe book", "details": e.to_string()})
                     .to_string(),
             )])),
@@ -5152,7 +5149,7 @@ impl TandoorMcpServer {
         let client = match self.ensure_authenticated().await {
             Ok(c) => c,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Authentication Error", "details": e.to_string()}).to_string(),
                 )]));
             }
@@ -5185,14 +5182,14 @@ impl TandoorMcpServer {
                         })
                     })
                     .collect();
-                Ok(CallToolResult::success(vec![Content::text(
+                Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(
                         &json!({"entries": entries_json, "total": response.count}),
                     )
                     .unwrap(),
                 )]))
             }
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(
                 json!({"error": "Failed to get recipe book entries", "details": e.to_string()})
                     .to_string(),
             )])),
@@ -5214,13 +5211,13 @@ impl TandoorMcpServer {
         let client = match self.ensure_authenticated().await {
             Ok(c) => c,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Authentication Error", "details": e.to_string()}).to_string(),
                 )]));
             }
         };
         let fail = |message: String| {
-            Ok(CallToolResult::error(vec![Content::text(
+            Ok(CallToolResult::error(vec![ContentBlock::text(
                 json!({"error": "Failed to add recipe to shopping list", "details": message})
                     .to_string(),
             )]))
@@ -5271,7 +5268,7 @@ impl TandoorMcpServer {
             return fail(e.to_string());
         }
 
-        Ok(CallToolResult::success(vec![Content::text(
+        Ok(CallToolResult::success(vec![ContentBlock::text(
             serde_json::to_string_pretty(&json!({
                 "recipe": recipe.name,
                 "servings": servings,
@@ -5299,7 +5296,7 @@ impl TandoorMcpServer {
         let client = match self.ensure_authenticated().await {
             Ok(c) => c,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Authentication Error", "details": e.to_string()}).to_string(),
                 )]));
             }
@@ -5308,7 +5305,7 @@ impl TandoorMcpServer {
         let foods = match client.list_all_foods().await {
             Ok(f) => f,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Failed to list foods", "details": e.to_string()}).to_string(),
                 )]));
             }
@@ -5329,7 +5326,7 @@ impl TandoorMcpServer {
             })
             .collect();
 
-        Ok(CallToolResult::success(vec![Content::text(
+        Ok(CallToolResult::success(vec![ContentBlock::text(
             serde_json::to_string_pretty(&json!({
                 "foods_checked": foods.len(),
                 "duplicate_groups": groups,
@@ -5353,13 +5350,13 @@ impl TandoorMcpServer {
         let client = match self.ensure_authenticated().await {
             Ok(c) => c,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Authentication Error", "details": e.to_string()}).to_string(),
                 )]));
             }
         };
         let fail = |message: String| {
-            Ok(CallToolResult::error(vec![Content::text(
+            Ok(CallToolResult::error(vec![ContentBlock::text(
                 json!({"error": "Failed to merge foods", "details": message}).to_string(),
             )]))
         };
@@ -5379,7 +5376,7 @@ impl TandoorMcpServer {
             return fail(e.to_string());
         }
 
-        Ok(CallToolResult::success(vec![Content::text(
+        Ok(CallToolResult::success(vec![ContentBlock::text(
             serde_json::to_string_pretty(&json!({
                 "merged": source.name,
                 "into": {"id": target.id, "name": target.name},
@@ -5404,7 +5401,7 @@ impl TandoorMcpServer {
         let client = match self.ensure_authenticated().await {
             Ok(c) => c,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Authentication Error", "details": e.to_string()}).to_string(),
                 )]));
             }
@@ -5416,7 +5413,7 @@ impl TandoorMcpServer {
         {
             Ok(r) => r.results,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Failed to get meal plans", "details": e.to_string()})
                         .to_string(),
                 )]));
@@ -5462,7 +5459,7 @@ impl TandoorMcpServer {
                 already_on_list.len()
             )
         });
-        let content = vec![Content::text(
+        let content = vec![ContentBlock::text(
             serde_json::to_string_pretty(&result).unwrap(),
         )];
         if failed.is_empty() {
@@ -6087,7 +6084,7 @@ impl TandoorMcpServer {
         let client = match self.ensure_authenticated().await {
             Ok(c) => c,
             Err(e) => {
-                return Ok(CallToolResult::error(vec![Content::text(
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
                     json!({"error": "Authentication Error", "details": e.to_string()}).to_string(),
                 )]));
             }
@@ -6127,14 +6124,14 @@ impl TandoorMcpServer {
                         })
                     })
                     .collect();
-                Ok(CallToolResult::success(vec![Content::text(
+                Ok(CallToolResult::success(vec![ContentBlock::text(
                     serde_json::to_string_pretty(
                         &json!({"conversions": conversions, "total": response.count}),
                     )
                     .unwrap(),
                 )]))
             }
-            Err(e) => Ok(CallToolResult::error(vec![Content::text(
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(
                 json!({"error": "Failed to get unit conversions", "details": e.to_string()})
                     .to_string(),
             )])),
@@ -6142,14 +6139,10 @@ impl TandoorMcpServer {
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for TandoorMcpServer {
     fn get_info(&self) -> ServerInfo {
-        ServerInfo {
-            protocol_version: ProtocolVersion::V_2025_03_26,
-            capabilities: ServerCapabilities::builder().enable_tools().build(),
-            server_info: Implementation::from_build_env(),
-            instructions: Some(
+        ServerInfo::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
                 "Tandoor recipe management MCP server. \
                 READ-ONLY tools (safe to call freely): search_recipes, get_recipe_details, \
                 get_shopping_list, search_foods, get_keywords, get_units, get_meal_plans, \
@@ -6172,16 +6165,7 @@ impl ServerHandler for TandoorMcpServer {
                 delete_shopping_list, delete_supermarket, delete_supermarket_category, \
                 remove_recipe_from_shopping_list, clear_shopping_list (removes checked items)."
                     .to_string(),
-            ),
-        }
-    }
-
-    async fn initialize(
-        &self,
-        _request: InitializeRequestParam,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<InitializeResult, McpError> {
-        Ok(self.get_info())
+        )
     }
 }
 

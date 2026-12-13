@@ -1047,8 +1047,10 @@ impl TandoorClient {
             .send()
             .await?;
 
-        if !response.status().is_success() {
-            anyhow::bail!("Failed to create meal plan: {}", response.status());
+        let status = response.status();
+        if !status.is_success() {
+            let error_body = response.text().await.unwrap_or_default();
+            anyhow::bail!("Failed to create meal plan: {status} - {error_body}");
         }
 
         let meal_plan = response.json().await?;

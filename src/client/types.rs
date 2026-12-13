@@ -18,7 +18,7 @@
 //! - [`Recipe`] maps "created_at"/"updated_at" to "created"/"updated" fields
 //! - Many fields are optional to handle varying API response formats
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 /// OAuth2 authentication token response from Tandoor.
@@ -390,29 +390,66 @@ pub struct ShoppingFood {
     pub supermarket_category: Option<serde_json::Value>,
 }
 
+/// The recipe on a meal plan (Tandoor sends a recipe overview; only these are needed).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MealPlanRecipe {
+    pub id: i32,
+    pub name: String,
+}
+
+/// A meal plan as Tandoor 2.x returns it: `from_date`/`to_date` datetimes replaced the
+/// old `date`, and `servings` is a decimal.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MealPlan {
     pub id: i32,
+    #[serde(default)]
     pub title: Option<String>,
-    pub recipe: Option<Recipe>,
-    pub servings: i32,
+    #[serde(default)]
+    pub recipe: Option<MealPlanRecipe>,
+    pub servings: f64,
+    #[serde(default)]
     pub note: Option<String>,
-    pub date: chrono::NaiveDate,
+    pub from_date: DateTime<FixedOffset>,
+    #[serde(default)]
+    pub to_date: Option<DateTime<FixedOffset>>,
     pub meal_type: MealType,
-    pub created: DateTime<Utc>,
-    pub updated: DateTime<Utc>,
+    #[serde(default)]
     pub created_by: serde_json::Value,
+    #[serde(default)]
+    pub shopping: Option<bool>,
+}
+
+impl MealPlan {
+    /// The day the plan is for, in Tandoor's local time.
+    pub fn date(&self) -> NaiveDate {
+        self.from_date.date_naive()
+    }
+
+    /// The last day, when the plan spans more than one day.
+    pub fn end_date(&self) -> Option<NaiveDate> {
+        self.to_date
+            .map(|d| d.date_naive())
+            .filter(|d| *d != self.date())
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MealType {
     pub id: i32,
     pub name: String,
+    #[serde(default)]
     pub order: i32,
-    pub color: String,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
     pub default: bool,
+    #[serde(default)]
     pub created_by: serde_json::Value,
+    #[serde(default)]
     pub icon: Option<String>,
+    /// Default time of day for this meal ("HH:MM:SS"), if set
+    #[serde(default)]
+    pub time: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -520,11 +557,17 @@ pub struct CreateShoppingListEntryRequest {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CreateMealPlanRequest {
+    // Tandoor rejects null for these, so unset ones are left out
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub recipe: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub servings: i32,
+    /// Sent as Tandoor 2.x's `from_date`; a bare date gets the meal type's default time
+    #[serde(rename = "from_date")]
     pub date: chrono::NaiveDate,
     pub meal_type: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 

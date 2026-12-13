@@ -2858,14 +2858,14 @@ impl TandoorMcpServer {
                     .map(|plan| {
                         json!({
                             "id": plan.id,
-                            "date": plan.date,
+                            "date": plan.date(),
+                            "end_date": plan.end_date(),
                             "meal_type": plan.meal_type.name,
                             "recipe_id": plan.recipe.as_ref().map(|r| r.id),
                             "recipe_name": plan.recipe.as_ref().map(|r| &r.name),
                             "title": plan.title,
                             "servings": plan.servings,
                             "note": plan.note,
-                            "created": plan.created
                         })
                     })
                     .collect();
@@ -2942,14 +2942,13 @@ impl TandoorMcpServer {
             Ok(meal_plan) => {
                 let result = json!({
                     "id": meal_plan.id,
-                    "date": meal_plan.date,
+                    "date": meal_plan.date(),
                     "meal_type": meal_plan.meal_type.name,
                     "recipe_id": meal_plan.recipe.as_ref().map(|r| r.id),
                     "recipe_name": meal_plan.recipe.as_ref().map(|r| &r.name),
                     "title": meal_plan.title,
                     "servings": meal_plan.servings,
                     "note": meal_plan.note,
-                    "created": meal_plan.created,
                     "success": true,
                     "message": "Meal plan created successfully"
                 });
@@ -3013,7 +3012,9 @@ impl TandoorMcpServer {
                     ));
                 }
             };
-            body.insert("date".to_string(), json!(date));
+            // Tandoor 2.x: a plan runs from_date..to_date; move both so it stays one day
+            body.insert("from_date".to_string(), json!(date));
+            body.insert("to_date".to_string(), json!(date));
         }
         if let Some(v) = params.meal_type {
             body.insert("meal_type".to_string(), json!(v));
@@ -3029,7 +3030,7 @@ impl TandoorMcpServer {
             Ok(meal_plan) => Ok(CallToolResult::success(vec![Content::text(
                 serde_json::to_string_pretty(&json!({
                     "id": meal_plan.id,
-                    "date": meal_plan.date,
+                    "date": meal_plan.date(),
                     "meal_type": meal_plan.meal_type.name,
                     "recipe_id": meal_plan.recipe.as_ref().map(|r| r.id),
                     "recipe_name": meal_plan.recipe.as_ref().map(|r| &r.name),
@@ -4795,7 +4796,7 @@ impl TandoorMcpServer {
                 }
             };
 
-            let scale = plan.servings as f64 / detailed.servings.unwrap_or(1) as f64;
+            let scale = plan.servings / detailed.servings.unwrap_or(1) as f64;
 
             for step in &detailed.steps {
                 for ingredient in &step.ingredients {
@@ -6138,6 +6139,50 @@ mod tests {
         assert_eq!(view["name"], "Lemon Chicken");
         assert_eq!(view["items"].as_array().unwrap().len(), 1);
         assert_eq!(view["items"][0]["food"], "Lemon");
+    }
+
+    #[test]
+    fn meal_plan_parses_tandoor_2_response() {
+        // Shape returned by Tandoor 2.x /api/meal-plan/ (trimmed)
+        let plan: crate::client::types::MealPlan = serde_json::from_value(json!({
+            "id": 10, "title": "", "servings": 4.0, "note": "", "note_markdown": "",
+            "recipe": {"id": 40, "name": "Lemon Herb Chicken", "keywords": [], "image": null},
+            "from_date": "2026-12-13T12:00:00-05:00", "to_date": "2026-12-13T12:00:00-05:00",
+            "meal_type": {"id": 1, "name": "Dinner", "order": 0, "time": null, "color": null, "created_by": 1},
+            "created_by": 1, "recipe_name": "Lemon Herb Chicken", "meal_type_name": "Dinner",
+            "shopping": false
+        }))
+        .unwrap();
+        assert_eq!(plan.date().to_string(), "2026-12-13");
+        assert_eq!(plan.end_date(), None);
+        assert_eq!(plan.servings, 4.0);
+        assert_eq!(plan.meal_type.name, "Dinner");
+        assert_eq!(plan.recipe.unwrap().id, 40);
+
+        // A late-evening plan keeps its local date, and multi-day plans report an end
+        let plan: crate::client::types::MealPlan = serde_json::from_value(json!({
+            "id": 11, "servings": 2, "from_date": "2026-12-13T23:30:00-05:00",
+            "to_date": "2026-12-15T12:00:00-05:00", "meal_type": {"id": 2, "name": "Lunch"}
+        }))
+        .unwrap();
+        assert_eq!(plan.date().to_string(), "2026-12-13");
+        assert_eq!(plan.end_date().unwrap().to_string(), "2026-12-15");
+        assert!(plan.recipe.is_none());
+    }
+
+    #[test]
+    fn create_meal_plan_request_sends_from_date() {
+        let body = serde_json::to_value(crate::client::types::CreateMealPlanRequest {
+            recipe: Some(40),
+            title: None,
+            servings: 2,
+            date: chrono::NaiveDate::from_ymd_opt(2026, 12, 25).unwrap(),
+            meal_type: 1,
+            note: None,
+        })
+        .unwrap();
+        assert_eq!(body["from_date"], "2026-12-25");
+        assert!(body.get("date").is_none(), "{body}");
     }
 
     #[test]

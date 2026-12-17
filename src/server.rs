@@ -2161,6 +2161,17 @@ impl TandoorMcpServer {
         }
     }
 
+    /// Ask Tandoor for its version and remember it (see `crate::compat`). Returns None
+    /// when this Tandoor doesn't report one.
+    pub async fn detect_tandoor_version(&self) -> Result<Option<String>, anyhow::Error> {
+        let client = self.ensure_authenticated().await?;
+        let version = client.server_version().await?;
+        if let Some(v) = &version {
+            crate::compat::set_detected(v.clone());
+        }
+        Ok(version)
+    }
+
     pub async fn test_api_access(&self) -> Result<(), anyhow::Error> {
         // Just check if we can authenticate - don't make actual API calls during startup
         // to avoid holding locks during network I/O
@@ -6186,7 +6197,7 @@ impl TandoorMcpServer {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for TandoorMcpServer {
     fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
+        let mut instructions = String::from(
                 "Tandoor recipe management MCP server. \
                 READ-ONLY tools (safe to call freely): search_recipes, get_recipe_details, \
                 get_shopping_list, search_foods, get_keywords, get_units, get_meal_plans, \
@@ -6208,8 +6219,14 @@ impl ServerHandler for TandoorMcpServer {
                 remove_from_shopping_list, merge_foods (deletes the source food), \
                 delete_shopping_list, delete_supermarket, delete_supermarket_category, \
                 remove_recipe_from_shopping_list, clear_shopping_list (removes checked items)."
-                    .to_string(),
-        )
+                    ,
+        );
+        if let Some(version) = crate::compat::detected() {
+            instructions.push(' ');
+            instructions.push_str(&crate::compat::describe(version));
+        }
+        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+            .with_instructions(instructions)
     }
 }
 

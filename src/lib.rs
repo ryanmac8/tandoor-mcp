@@ -30,6 +30,7 @@
 //! ```
 
 pub mod client;
+pub mod compat;
 pub mod server;
 
 pub use client::TandoorClient;

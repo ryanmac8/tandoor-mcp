@@ -5,6 +5,15 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    # Mondays 06:00 UTC: catches a new Tandoor release (`latest`) without a PR
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      tandoor_versions:
+        description: 'Tandoor image tags to test, as a JSON list (e.g. ["2.8.0", "latest"])'
+        required: false
+        default: '["latest", "2.7", "2.6", "2.5", "2.4"]'
 
 env:
   CARGO_TERM_COLOR: always
@@ -27,7 +36,7 @@ jobs:
 
       - name: Install system dependencies
         run: |
-          sudo apt-get update
+          sudo apt-get update || true
           sudo apt-get install -y pkg-config libssl-dev
 
       - name: Check formatting
@@ -39,25 +48,16 @@ jobs:
       - name: Unit tests (no network/Docker required)
         run: cargo test --test test_types -- --test-threads=1
 
-  # Full integration tests against a live Tandoor instance
+  # Integration + end-to-end tests against every supported Tandoor release line.
+  # `latest` catches a new Tandoor release before anyone upgrades to it; the weekly
+  # schedule re-runs this even when no PR is open.
   integration-test:
-    name: Integration Tests
+    name: Tandoor ${{ matrix.tandoor }}
     runs-on: ubuntu-latest
-
-    services:
-      db:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_DB: tandoor
-          POSTGRES_USER: tandoor
-          POSTGRES_PASSWORD: tandoor
-        ports:
-          - "5432:5432"
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
+    strategy:
+      fail-fast: false
+      matrix:
+        tandoor: ${{ fromJSON(github.event.inputs.tandoor_versions || '["latest", "2.7", "2.6", "2.5", "2.4"]') }}
 
     steps:
       - uses: actions/checkout@v4
@@ -69,74 +69,33 @@ jobs:
 
       - name: Install system dependencies
         run: |
-          sudo apt-get update
+          # A flaky third-party apt mirror shouldn't fail the run; the packages come from Ubuntu
+          sudo apt-get update || true
           sudo apt-get install -y pkg-config libssl-dev
 
-      - name: Start Tandoor
-        run: |
-          docker run -d --name tandoor \
-            --network host \
-            -e DB_ENGINE=django.db.backends.postgresql \
-            -e POSTGRES_HOST=127.0.0.1 \
-            -e POSTGRES_PORT=5432 \
-            -e POSTGRES_DB=tandoor \
-            -e POSTGRES_USER=tandoor \
-            -e POSTGRES_PASSWORD=tandoor \
-            -e SECRET_KEY=ci-test-secret-key \
-            -e TANDOOR_PORT=8080 \
-            -e ALLOWED_HOSTS="*" \
-            vabene1111/recipes:latest
+      - name: Build
+        run: cargo build --all-targets
 
-      - name: Wait for Tandoor to be ready
+      - name: Start Tandoor ${{ matrix.tandoor }}
         run: |
-          for i in $(seq 1 30); do
-            if ! docker inspect --format='{{.State.Running}}' tandoor 2>/dev/null | grep -q true; then
-              echo "Tandoor container is not running; dumping logs:"
-              docker logs tandoor 2>&1 || true
-              exit 1
-            fi
-            if curl -s --max-time 3 http://localhost:8080/api/ -o /dev/null; then
-              echo "Tandoor is ready"
-              exit 0
-            fi
-            echo "Waiting... ($i/30)"
-            sleep 5
-          done
-          echo "Tandoor never became ready; dumping logs:"
-          docker logs tandoor 2>&1 || true
-          exit 1
-
-      - name: Create test user and get auth token
-        run: |
-          PYTHON=/opt/recipes/venv/bin/python
-          # Wait for the container's own startup migrations to finish
-          for i in $(seq 1 30); do
-            if docker exec tandoor $PYTHON /opt/recipes/manage.py showmigrations auth \
-                2>/dev/null | grep -q "\[X\]"; then
-              echo "Migrations complete"
-              break
-            fi
-            echo "Waiting for migrations... ($i/30)"
-            sleep 5
-          done
-          docker exec tandoor $PYTHON /opt/recipes/manage.py createsuperuser \
-            --username admin --email admin@test.local --noinput || true
-          # Space + token via Django: /api-token-auth/ now redirects to the login page,
-          # and a user without a space gets 403 everywhere
-          docker cp scripts/ci_tandoor_setup.py tandoor:/tmp/ci_tandoor_setup.py
-          TOKEN=$(docker exec tandoor $PYTHON /opt/recipes/manage.py shell \
-            -c "exec(open('/tmp/ci_tandoor_setup.py').read())" | grep '^tda_' | tail -1)
-          if [ -z "$TOKEN" ]; then echo "Failed to create a Tandoor API token"; exit 1; fi
+          scripts/start_tandoor.sh "${{ matrix.tandoor }}" 8080 > tandoor.env
+          TOKEN=$(sed -n 's/^TANDOOR_AUTH_TOKEN=//p' tandoor.env)
+          VERSION=$(sed -n 's/^TANDOOR_VERSION=//p' tandoor.env)
           echo "::add-mask::$TOKEN"
-          echo "TANDOOR_AUTH_TOKEN=$TOKEN" >> $GITHUB_ENV
+          echo "TANDOOR_AUTH_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+          echo "Testing against Tandoor $VERSION" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Tandoor version::${{ matrix.tandoor }} is Tandoor $VERSION"
 
-      - name: Run integration tests
+      - name: Integration and end-to-end tests
         env:
           TANDOOR_BASE_URL: http://localhost:8080
-        # The token is created directly (no rate-limited login), so failures are real.
         run: |
           set -o pipefail
-          cargo test --no-fail-fast -- --test-threads=1 --skip test_types 2>&1 | tee test-output.txt
+          cargo test --no-fail-fast -- --test-threads=1 2>&1 | tee test-output.txt
+
+      - name: Tandoor logs
+        if: failure()
+        run: docker logs --tail 200 tandoor-e2e || true
 
   # Security audit — informational only, never blocks CI
   security:

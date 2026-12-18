@@ -76,6 +76,21 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("Successfully authenticated with Tandoor");
 
+    match startup_server.detect_tandoor_version().await {
+        Ok(Some(version)) => {
+            let message = mcp_tandoor::compat::describe(&version);
+            match mcp_tandoor::compat::compatibility(&version) {
+                mcp_tandoor::compat::Compatibility::Tested => tracing::info!("{message}"),
+                _ => tracing::warn!("{message}"),
+            }
+        }
+        Ok(None) => tracing::warn!(
+            "Tandoor didn't report its version (tested with {})",
+            mcp_tandoor::compat::tested_range()
+        ),
+        Err(e) => tracing::warn!("Couldn't read the Tandoor version: {e}"),
+    }
+
     let base_url_clone = base_url.clone();
 
     let service = StreamableHttpService::new(

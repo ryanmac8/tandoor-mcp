@@ -892,6 +892,35 @@ impl TandoorClient {
         Ok(serde_json::from_str(&text)?)
     }
 
+    /// Tandoor's version from the public server-settings endpoint, e.g. "2.7.9".
+    /// None when this Tandoor doesn't report one.
+    pub async fn server_version(&self) -> Result<Option<String>> {
+        let url = format!("{}/api/server-settings/current/", self.base_url);
+        let mut request = self.client.get(&url);
+        if let Ok(auth_header) = self.get_auth_header() {
+            request = request.header("Authorization", auth_header);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to connect to Tandoor API: {e}"))?;
+        // Older versions redirect unknown API paths to the login page
+        if !response.status().is_success()
+            || !response.url().path().starts_with("/api/server-settings")
+        {
+            return Ok(None);
+        }
+        let body: serde_json::Value = match response.json().await {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+        Ok(body["version"]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(String::from))
+    }
+
     // Inventory (the Pantry page). Older Tandoor versions don't have these endpoints
     // and only track the per-food `food_onhand` flag.
 

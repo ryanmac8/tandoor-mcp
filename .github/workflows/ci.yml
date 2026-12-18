@@ -83,6 +83,7 @@ jobs:
           VERSION=$(sed -n 's/^TANDOOR_VERSION=//p' tandoor.env)
           echo "::add-mask::$TOKEN"
           echo "TANDOOR_AUTH_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+          echo "TANDOOR_VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "Testing against Tandoor $VERSION" >> "$GITHUB_STEP_SUMMARY"
           echo "::notice title=Tandoor version::${{ matrix.tandoor }} is Tandoor $VERSION"
 

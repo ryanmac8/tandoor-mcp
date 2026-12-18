@@ -177,6 +177,25 @@ async fn e2e_protocol() {
         );
     }
 
+    // The server reads Tandoor's version at startup and tells clients which one it is.
+    // TANDOOR_VERSION (from scripts/start_tandoor.sh) pins the exact one when known.
+    let init = mcp
+        .rpc(
+            "initialize",
+            json!({"protocolVersion": "2025-11-25", "capabilities": {},
+                   "clientInfo": {"name": "e2e", "version": "1"}}),
+        )
+        .await;
+    let instructions = init["result"]["instructions"].as_str().unwrap_or_default();
+    let expected = match std::env::var("TANDOOR_VERSION") {
+        Ok(v) if !v.is_empty() && v != "unknown" => format!("Connected to Tandoor {v}"),
+        _ => "Connected to Tandoor".to_string(),
+    };
+    assert!(
+        instructions.contains(&expected),
+        "instructions don't name the Tandoor version ({expected}): {instructions}"
+    );
+
     let list = mcp.rpc("tools/list", json!({})).await;
     let tools = list["result"]["tools"].as_array().expect("tools array");
     assert_eq!(tools.len(), EXPECTED_TOOLS, "tool count changed");

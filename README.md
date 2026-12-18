@@ -316,32 +316,42 @@ RUST_LOG=debug cargo run
 # Unit tests — no network or Docker required
 cargo test --test test_types
 
-# Integration tests — requires a live Tandoor instance
+# Integration + end-to-end tests — need a live Tandoor and an API token
 TANDOOR_BASE_URL=http://localhost:8080 \
 TANDOOR_AUTH_TOKEN=tda_your_token \
 cargo test -- --test-threads=1
 ```
 
-The integration test suite can also be driven through `./scripts/test.sh` which manages a Docker-based Tandoor instance:
+`tests/test_e2e_mcp.rs` is the end-to-end suite: it starts the real `mcp-tandoor` binary and
+drives it over Streamable HTTP like an MCP client does (protocol handshake, every read-only tool,
+and create → update → delete flows for recipes, recipe books, meal plans, shopping lists, stores
+and the pantry). Each test uses uniquely named data and removes it again.
+
+To test against a specific Tandoor version, `scripts/start_tandoor.sh` starts a throwaway Tandoor
+with its own Postgres and prints a token (needs only Docker):
 
 ```bash
-./scripts/test.sh test           # full run: up, test, down
-./scripts/test.sh test --keep-running
-./scripts/test.sh up / down / logs
+eval "$(scripts/start_tandoor.sh 2.6 8080 | tail -1)"    # any vabene1111/recipes tag
+TANDOOR_BASE_URL=http://localhost:8080 cargo test -- --test-threads=1
+scripts/start_tandoor.sh --down
 ```
 
-**Testing requirements**: Docker + Docker Compose installed, ports 8080 and 5432 available.
+The older `./scripts/test.sh` drives a Docker Compose based Tandoor instead
+(`./scripts/test.sh test`, `--keep-running`, `up` / `down` / `logs`).
 
 ### CI
 
-GitHub Actions runs on every push and pull request:
+GitHub Actions runs on every push and pull request, and weekly (Mondays) to catch new Tandoor releases:
 
-| Job               | What it does                                                         |
-| ----------------- | -------------------------------------------------------------------- |
-| `unit-test`       | fmt check, clippy, `cargo test --test test_types` (no Docker/network) |
-| `integration-test`| spins up Postgres + Tandoor, creates a test user, runs all tests     |
-| `security`        | `cargo audit` for known vulnerabilities                              |
-| `docker-build`    | builds the Docker image (no push) to verify the `Dockerfile`        |
+| Job                  | What it does                                                                |
+| -------------------- | --------------------------------------------------------------------------- |
+| `Unit Tests`         | fmt check, clippy, `cargo test --test test_types` (no Docker/network)        |
+| `Tandoor <version>`  | one job per Tandoor release line (`latest`, 2.7, 2.6, 2.5, 2.4): starts that Tandoor, runs every integration and end-to-end test |
+| `Security Audit`     | `cargo audit` for known vulnerabilities                                     |
+| `Docker Build`       | builds the Docker image (no push) to verify the `Dockerfile`               |
+
+To try other Tandoor tags (a release candidate, say), run the CI workflow by hand from the Actions
+tab with `tandoor_versions` set to a JSON list such as `["2.8.0", "latest"]`.
 
 The `publish` workflow builds a multi-platform image (`linux/amd64`, `linux/arm64`) and pushes it to `ghcr.io/ryanmac8/tandoor-mcp` on push to `main` or a version tag.
 

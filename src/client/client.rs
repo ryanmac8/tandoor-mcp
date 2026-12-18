@@ -895,7 +895,8 @@ impl TandoorClient {
     // Inventory (the Pantry page). Older Tandoor versions don't have these endpoints
     // and only track the per-food `food_onhand` flag.
 
-    /// Whether this Tandoor instance has the Inventory API. A 404 means it predates it.
+    /// Whether this Tandoor instance has the Inventory API. Versions before it answer
+    /// unknown API paths with a 404, or (2.5 and older) redirect them to the login page.
     pub async fn inventory_supported(&self) -> Result<bool> {
         let auth_header = self.get_auth_header()?;
         let url = format!("{}/api/inventory-location/?page_size=1", self.base_url);
@@ -907,7 +908,8 @@ impl TandoorClient {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to connect to Tandoor API: {e}"))?;
         let status = response.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
+        let redirected = !response.url().path().starts_with("/api/inventory-location");
+        if status == reqwest::StatusCode::NOT_FOUND || redirected {
             return Ok(false);
         }
         if !status.is_success() {

@@ -3899,7 +3899,8 @@ impl TandoorMcpServer {
         let mut errors = Vec::new();
         let create_missing = params.create_missing.unwrap_or(true);
 
-        // Loaded on first use: units (id + name) and inventory locations
+        // Loaded on first use: inventory support, units (id + name) and inventory locations
+        let mut supported: Option<bool> = None;
         let mut units: Option<Vec<serde_json::Value>> = None;
         let mut locations: Option<Vec<serde_json::Value>> = None;
 
@@ -4001,6 +4002,30 @@ impl TandoorMcpServer {
                         "name": food.name,
                         "available": food.food_onhand,
                         "status": if created { "created" } else { "updated" }
+                    })),
+                    Err(e) => errors.push(err("Failed to update availability", e.to_string())),
+                }
+                continue;
+            }
+
+            // Without the inventory API (older Tandoor) only the on-hand flag exists
+            if supported.is_none() {
+                match client.inventory_supported().await {
+                    Ok(s) => supported = Some(s),
+                    Err(e) => {
+                        errors.push(err("Failed to check inventory support", e.to_string()));
+                        continue;
+                    }
+                }
+            }
+            if supported == Some(false) {
+                match client.update_food_availability(food_id, !removing).await {
+                    Ok(food) => updated.push(json!({
+                        "id": food.id,
+                        "name": food.name,
+                        "available": food.food_onhand,
+                        "status": if removing { "removed" } else if created { "created" } else { "updated" },
+                        "note": "This Tandoor version has no inventory API, so only on-hand flags are tracked (no quantities, locations or expiry dates)"
                     })),
                     Err(e) => errors.push(err("Failed to update availability", e.to_string())),
                 }
@@ -4248,8 +4273,16 @@ impl TandoorMcpServer {
             Ok(c) => c,
             Err(e) => return fail(format!("Authentication failed: {e}")),
         };
+        let supported = match client.inventory_supported().await {
+            Ok(s) => s,
+            Err(e) => return fail(e.to_string()),
+        };
         let mut query = Vec::new();
-        if let Some(name) = params.location.as_deref().filter(|l| !l.trim().is_empty()) {
+        if let Some(name) = params
+            .location
+            .as_deref()
+            .filter(|l| supported && !l.trim().is_empty())
+        {
             let locations = match client.api_list_all("inventory-location").await {
                 Ok(l) => l,
                 Err(e) => return fail(e.to_string()),
@@ -4259,9 +4292,13 @@ impl TandoorMcpServer {
                 Err(e) => return fail(e),
             }
         }
-        let entries = match client.api_list_all_query("inventory-entry", &query).await {
-            Ok(e) => e,
-            Err(e) => return fail(e.to_string()),
+        let entries = if supported {
+            match client.api_list_all_query("inventory-entry", &query).await {
+                Ok(e) => e,
+                Err(e) => return fail(e.to_string()),
+            }
+        } else {
+            Vec::new()
         };
         let needle = params.food.as_deref().map(|f| f.trim().to_lowercase());
         let today = chrono::Local::now().date_naive();
@@ -4319,11 +4356,15 @@ impl TandoorMcpServer {
                 Err(e) => return fail(format!("Failed to list foods: {e}")),
             }
         }
-        let result = json!({
+        let mut result = json!({
             "count": items.len(),
             "items": items,
             "on_hand_without_quantity": on_hand_only,
         });
+        if !supported {
+            result["supported"] = json!(false);
+            result["note"] = json!("This Tandoor version has no inventory API, so only on-hand flags are tracked (no quantities, locations or expiry dates)");
+        }
         Ok(CallToolResult::success(vec![ContentBlock::text(
             serde_json::to_string_pretty(&result).unwrap(),
         )]))
